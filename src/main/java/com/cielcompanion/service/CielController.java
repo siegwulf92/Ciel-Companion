@@ -32,6 +32,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
 import java.util.Set;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -45,7 +46,8 @@ public class CielController {
 
     private static final Random random = new Random();
     private static final int HIGH_CPU_THRESHOLD = 90;
-    private static final long CPU_ALERT_COOLDOWN_MS = 60000;
+    private static final long CPU_ALERT_COOLDOWN_MS = 5 * 60 * 1000L;
+    private static volatile long lastCpuSuppressionLogTime = 0;
     private static final int REQUIRED_ACTIVE_TICKS_FOR_RETURN = 1;
     private static final AtomicLong idleReportGeneration = new AtomicLong();
 
@@ -608,8 +610,46 @@ public class CielController {
             CielState.setHighCpuSince(0); return;
         }
         long currentTime = System.currentTimeMillis();
+
+        // The legacy alert path used to speak solely from the aggregate CPU
+        // number, so Defender scans and OS idle samples could interrupt the
+        // user even though ObserverService correctly ignored them.  Require
+        // an attributable process and apply the same centralized filter.
+        Optional<SystemMonitor.ProcessInfo> topProcess;
+        try {
+            topProcess = SystemMonitor.getTopProcessByCpu();
+        } catch (RuntimeException unavailable) {
+            CielState.setHighCpuSince(0);
+            if (currentTime - lastCpuSuppressionLogTime > CPU_ALERT_COOLDOWN_MS) {
+                lastCpuSuppressionLogTime = currentTime;
+                System.out.println("[System Guardian] high_cpu_unattributed reason=process-inventory-unavailable");
+            }
+            return;
+        }
+        if (topProcess.isEmpty()) {
+            CielState.setHighCpuSince(0);
+            if (currentTime - lastCpuSuppressionLogTime > CPU_ALERT_COOLDOWN_MS) {
+                lastCpuSuppressionLogTime = currentTime;
+                System.out.println("[System Guardian] high_cpu_unattributed reason=no-top-process");
+            }
+            return;
+        }
+        String topName = topProcess.get().name() == null ? "" : topProcess.get().name().trim();
+        if (SystemMonitor.isBackgroundMaintenanceProcess(topName)) {
+            CielState.setHighCpuSince(0);
+            if (currentTime - lastCpuSuppressionLogTime > CPU_ALERT_COOLDOWN_MS) {
+                lastCpuSuppressionLogTime = currentTime;
+                System.out.printf(java.util.Locale.ROOT,
+                        "[System Guardian] high_cpu_suppressed cpu=%.1f%% top_process=%s reason=background-maintenance%n",
+                        metrics.cpuLoadPercent(), topName);
+            }
+            return;
+        }
         if (CielState.getHighCpuSince() == 0) { CielState.setHighCpuSince(currentTime); return; }
         if (currentTime - CielState.getHighCpuSince() > CPU_ALERT_COOLDOWN_MS) {
+            System.out.printf(java.util.Locale.ROOT,
+                    "[System Guardian] high_cpu_alert cpu=%.1f%% top_process=%s pid=%d%n",
+                    metrics.cpuLoadPercent(), topName, topProcess.get().pid());
             LineManager.getCpuAlertLine().ifPresent(line -> {
                 SpeechService.speakPreformatted(line.text().replace("{cpu_load}", String.valueOf(metrics.cpuLoadPercent())));
             });

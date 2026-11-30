@@ -19,7 +19,6 @@ import java.nio.file.StandardOpenOption;
 import java.time.LocalDate;
 import java.util.LinkedList;
 import java.util.Optional;
-import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.ScheduledExecutorService;
@@ -47,18 +46,6 @@ public class ObserverService {
     // Fatigue threshold set to 2 hours
     private static final long FATIGUE_THRESHOLD_MS = 2 * 60 * 60 * 1000L;
     
-    // Processes to ignore for System Guardian memory alerts
-    private static final Set<String> IGNORED_GUARDIAN_PROCESSES = Set.of(
-        "llama-server.exe", "ollama.exe", "ollama_llama_server.exe", 
-        "python.exe", "pythonw.exe", "lmstudio-server.exe", "java.exe", "javaw.exe",
-        // Windows maintenance/security work is not an actionable Ciel or user
-        // workload.  Defender commonly appears as MsMpEng.exe while it scans
-        // the large model/cache directories; the idle-process names are also
-        // not a real CPU consumer and must never become spoken alarms.
-        "msmpeng.exe", "msmpengcp.exe", "antimalware service executable",
-        "system idle process", "idle", "idle.exe"
-    );
-
     // Quick truncator to stop massive JSON prompts from bloating the AI Context
     private static String truncateLog(String text) {
         if (text == null) return "";
@@ -150,7 +137,7 @@ public class ObserverService {
                 // Do not turn Windows maintenance, Defender, or a bogus idle
                 // sample into a spoken interruption.  Keep a concise, cooled
                 // diagnostic so the cause remains visible in the log.
-                if (!IGNORED_GUARDIAN_PROCESSES.contains(procName)) {
+                if (!SystemMonitor.isBackgroundMaintenanceProcess(procName)) {
                     lastSystemWarningTime = now;
                     
                     

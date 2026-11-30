@@ -10,6 +10,7 @@ import oshi.software.os.OperatingSystem;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -27,6 +28,31 @@ public class SystemMonitor {
     private static double cachedCpuLoad;
     private static volatile boolean processInventoryUnavailable = false;
     private static volatile long lastProcessInventoryFailure = 0;
+
+    /**
+     * Names that represent Windows maintenance/security work or the OS's
+     * synthetic idle sample rather than an actionable user workload.  Keep
+     * this list centralized so the periodic observer and the controller's
+     * legacy CPU alarm apply the same safety policy.
+     */
+    private static final Set<String> BACKGROUND_MAINTENANCE_PROCESSES = Set.of(
+        "llama-server.exe", "ollama.exe", "ollama_llama_server.exe",
+        "python.exe", "pythonw.exe", "lmstudio-server.exe", "java.exe", "javaw.exe",
+        "msmpeng.exe", "msmpengcp.exe", "antimalware service executable",
+        "system idle process", "idle", "idle.exe", "system", "system.exe",
+        "system interrupts", "system interrupts.exe", "trustedinstaller.exe",
+        "tiworker.exe", "dismhost.exe", "usocoreworker.exe",
+        "mo uso core worker process"
+    );
+
+    public static boolean isBackgroundMaintenanceProcess(String processName) {
+        if (processName == null || processName.isBlank()) return false;
+        String normalized = processName.trim().toLowerCase(Locale.ROOT);
+        int slash = Math.max(normalized.lastIndexOf('\\'), normalized.lastIndexOf('/'));
+        if (slash >= 0 && slash + 1 < normalized.length()) normalized = normalized.substring(slash + 1);
+        return BACKGROUND_MAINTENANCE_PROCESSES.contains(normalized)
+                || normalized.contains("antimalware service executable");
+    }
 
     private static long virtualIdleStartTime = System.currentTimeMillis();
     private static long lastHardwareIdleMs = 0;
