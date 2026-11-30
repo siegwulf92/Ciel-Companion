@@ -1,0 +1,17 @@
+name: Companion regression checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  companion:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - run: mvn -B package
+      - shell: pwsh
+        run: ./tests/run-companion-smoke.ps1 -Jar ./target/ciel-idle-companion-1.0-SNAPSHOT.jar

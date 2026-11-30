@@ -495,6 +495,9 @@ public class FinanceService {
                             rows, total))
                     .append("- Source file last modified: **")
                     .append(Files.getLastModifiedTime(portfolio).toString())
+                    .append("**.\n- Portfolio SHA-256: **")
+                    .append(java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
+                            .digest(Files.readAllBytes(portfolio))))
                     .append("**.\n");
             if (minQuote != null) out.append("- Quote-date range present in the file: **")
                     .append(minQuote).append(" through ").append(maxQuote).append("**.\n");
@@ -559,7 +562,7 @@ public class FinanceService {
             if (!matcher.find()) return false;
             Instant existing = Instant.parse(matcher.group(1).trim());
             Instant source = Files.getLastModifiedTime(portfolio).toInstant();
-            return !existing.isBefore(source);
+            return existing.isAfter(source);
         } catch (Exception ignored) {
             // An unparseable/legacy report is not trusted as newer evidence;
             // the next complete run is allowed to replace it.

@@ -50,3 +50,4 @@ __pycache__/
 *.key
 *.pub
 trigger-keys.properties
+/dependency-reduced-pom.xml

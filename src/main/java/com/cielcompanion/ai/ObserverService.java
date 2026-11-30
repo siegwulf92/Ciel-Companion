@@ -129,7 +129,7 @@ public class ObserverService {
         if (systemPressure.observe(metrics.cpuLoadPercent(), metrics.memoryUsagePercent(), now)
             && (now - lastSystemWarningTime > 5 * 60 * 1000)) {
             
-            Optional<ProcessInfo> topProc = metrics.memoryUsagePercent() > 95 ? SystemMonitor.getTopProcessByMemory() : SystemMonitor.getTopProcessByCpu();
+            Optional<ProcessInfo> topProc = SystemMonitor.getTopProcessByMemory();
             
             if (topProc.isPresent()) {
                 String procName = topProc.get().name() == null ? "" : topProc.get().name().toLowerCase(java.util.Locale.ROOT).trim();
@@ -148,8 +148,8 @@ public class ObserverService {
                             "[System Guardian] sustained_pressure cpu=%.1f%% ram=%.1f%% top_process=%s%n",
                             metrics.cpuLoadPercent(), metrics.memoryUsagePercent(), topProc.get().name());
                     String measuredWarning = String.format(java.util.Locale.ROOT,
-                            "[Concerned] This computer has sustained high resource use: CPU %.0f percent and memory %.0f percent.",
-                            metrics.cpuLoadPercent(), metrics.memoryUsagePercent());
+                            "[Concerned] Memory usage has stayed above 95 percent. It is currently %.0f percent.",
+                            metrics.memoryUsagePercent());
                     extractAndSpeak(measuredWarning);
                     return; 
                 } else if (now - lastSystemPressureSuppressionLogTime > 5 * 60 * 1000) {
