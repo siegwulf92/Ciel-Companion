@@ -67,8 +67,25 @@ public final class BreezeUsageTracker {
                         && result.get("reserved").isJsonPrimitive() && result.get("reserved").getAsBoolean()
                         && requestId.equals(result.has("request_id") ? result.get("request_id").getAsString() : "")
                         && requestDay.equals(result.has("day") ? result.get("day").getAsString() : "");
+                boolean localOnly = result.has("mode") && result.get("mode").isJsonPrimitive()
+                        && "local-only".equals(result.get("mode").getAsString());
+                boolean localReserved = result.has("local_reserved") && result.get("local_reserved").isJsonPrimitive()
+                        && result.get("local_reserved").getAsBoolean();
                 String reason = result.has("reason") && result.get("reason").isJsonPrimitive()
                         ? result.get("reason").getAsString() : (confirmed ? "both-confirmed" : "unknown");
+                if (!confirmed && Settings.isBreezeLocalFallbackWhenPeerOffline()
+                        && (localReserved || localOnly || "no-peer-config".equals(reason))) {
+                    // A local-only response either already retained the
+                    // reservation in the shared bridge database (peer
+                    // unreachable) or explicitly says no peer is configured.
+                    // Only the latter needs a local ledger write here.
+                    boolean accepted = localReserved || reserveLocal(credits, source);
+                    System.out.println("[Breeze TTS] " + (accepted
+                            ? "Peer unavailable; using Breeze with bounded local reservation"
+                            : "Local Breeze allowance exhausted; Azure fallback")
+                            + " (reason=" + reason + ").");
+                    return accepted;
+                }
                 System.out.println("[Breeze TTS] Two-device reservation "
                         + (confirmed ? "confirmed" : "declined; Azure fallback") + " (reason=" + reason + ")");
                 return confirmed;
@@ -79,6 +96,21 @@ public final class BreezeUsageTracker {
                 if (process != null && process.isAlive()) process.destroyForcibly();
                 if (resultFile != null) try { Files.deleteIfExists(resultFile); } catch (IOException ignored) { }
             }
+        }
+    }
+
+    private static boolean reserveLocal(long credits, String text) {
+        synchronized (LOCK) {
+            String day = LocalDate.now(ZoneId.of("America/New_York")).toString();
+            Properties current = read();
+            long used = day.equals(current.getProperty("day"))
+                    ? parseLong(current.getProperty("credits"), 0L) : 0L;
+            long limit = Math.min(400L, Math.max(1L, Settings.getBreezeDailyCreditLimit()));
+            if (credits > limit || used > limit - credits) return false;
+            current.setProperty("day", day);
+            current.setProperty("credits", Long.toString(used + credits));
+            current.setProperty("lastCharacters", Integer.toString(text == null ? 0 : text.codePointCount(0, text.length())));
+            return write(current);
         }
     }
 

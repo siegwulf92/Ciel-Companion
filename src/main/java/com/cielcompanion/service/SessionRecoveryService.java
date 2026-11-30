@@ -69,10 +69,11 @@ public final class SessionRecoveryService {
             String previousId = text(previous, "session_id");
             String previousTerminal = text(previous, "terminal_state");
             String previousIntent = text(previous, "shutdown_intent");
-            String durablePlannedIntent = consumePlannedRestartMarker(root, previousId);
-            if (durablePlannedIntent != null) previousIntent = durablePlannedIntent;
             String previousStarted = text(previous, "started_at");
             String previousHeartbeat = text(previous, "last_heartbeat");
+            String durablePlannedIntent = consumePlannedRestartMarker(root, previousId,
+                    previousStarted, previousHeartbeat);
+            if (durablePlannedIntent != null) previousIntent = durablePlannedIntent;
             String systemEvents = collectSystemEvents();
             String bootObservation = collectBootObservation();
             String classification = (previousId == null || previousId.isBlank())
@@ -216,6 +217,19 @@ public final class SessionRecoveryService {
      * the same JSON file concurrently and lose the planned-restart intent.
      */
     static String consumePlannedRestartMarker(Path root, String previousSessionId) {
+        return consumePlannedRestartMarker(root, previousSessionId, null, null);
+    }
+
+    /**
+     * Consume the updater's one-shot marker even when activation rewrote the
+     * session ledger before the next JVM started.  The marker is created by
+     * the guarded updater in the device-local directory and expires quickly;
+     * requiring the old JVM UUID here used to turn a valid paired update into
+     * a false crash report when the old process could not finish its final
+     * state write.
+     */
+    static String consumePlannedRestartMarker(Path root, String previousSessionId,
+                                               String previousStartedAt, String previousHeartbeat) {
         Path marker = root.resolve(".local/ciel-session/planned-restart.json");
         if (!Files.isRegularFile(marker)) return null;
         try {
@@ -224,16 +238,34 @@ public final class SessionRecoveryService {
             String markerSession = text(value, "session_id");
             String intent = text(value, "intent");
             String createdAt = text(value, "created_at");
-            boolean sameSession = previousSessionId != null && previousSessionId.equals(markerSession);
+            boolean sameSession = previousSessionId != null && !previousSessionId.isBlank()
+                    && previousSessionId.equals(markerSession);
             long markerAge = secondsSince(createdAt);
             boolean recent = markerAge >= 0 && markerAge <= PLANNED_RESTART_TTL_SECONDS;
-            return sameSession && recent && intent.toLowerCase(Locale.ROOT).startsWith("planned_")
+            // A recent explicit update marker is sufficient when the updater
+            // had to replace or refresh session-state.json and the UUID no
+            // longer matches.  The short TTL and planned_* intent keep this
+            // fail-closed for stale or arbitrary local files.
+            boolean followsPrevious = isAfter(createdAt, previousStartedAt)
+                    || isAfter(createdAt, previousHeartbeat);
+            boolean safeSessionRefresh = !sameSession && recent && followsPrevious;
+            return (sameSession || safeSessionRefresh) && recent
+                    && intent.toLowerCase(Locale.ROOT).startsWith("planned_")
                     ? intent : null;
         } catch (Exception e) {
             System.err.println("Ciel Warning: Planned-restart marker unreadable; ignoring it: " + e.getMessage());
             return null;
         } finally {
             try { Files.deleteIfExists(marker); } catch (IOException ignored) {}
+        }
+    }
+
+    private static boolean isAfter(String candidate, String prior) {
+        if (candidate == null || candidate.isBlank() || prior == null || prior.isBlank()) return false;
+        try {
+            return Instant.parse(candidate).isAfter(Instant.parse(prior).minusSeconds(5));
+        } catch (DateTimeParseException ignored) {
+            return false;
         }
     }
 

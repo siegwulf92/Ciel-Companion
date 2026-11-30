@@ -128,8 +128,7 @@ public class HolidayService {
         int month = date.getMonthValue();
         int day = date.getDayOfMonth();
         
-        // Personal & Fixed Dates
-        if (month == 12 && day == 30) return "Master Taylor's Birthday"; // ~7:40 PM EST, 1992
+        // Fixed public dates. Personal dates belong in the ignored user profile.
         if (month == 1 && day == 1) return "New Year's Day";
         if (month == 2 && day == 14) return "Valentine's Day";
         if (month == 3 && day == 10) return "Mario Day";

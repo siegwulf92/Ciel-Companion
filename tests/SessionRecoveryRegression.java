@@ -17,12 +17,22 @@ public final class SessionRecoveryRegression {
         require("planned_paired_update".equals(intent), "matching fresh marker was not accepted");
         require(!Files.exists(marker), "accepted marker was not consumed");
 
-        Files.writeString(marker, "{\"session_id\":\"other-session\","
+        Files.writeString(marker, "{\"session_id\":\"other-session\"," 
                 + "\"intent\":\"planned_paired_update\",\"created_at\":\""
                 + Instant.now() + "\"}", StandardCharsets.UTF_8);
-        require(SessionRecoveryService.consumePlannedRestartMarker(root, "session-a") == null,
-                "marker from another session was accepted");
-        require(!Files.exists(marker), "rejected marker was not consumed");
+        require("planned_paired_update".equals(
+                        SessionRecoveryService.consumePlannedRestartMarker(root, "session-a",
+                                Instant.now().minusSeconds(30).toString(), Instant.now().minusSeconds(20).toString())),
+                "recent explicit update marker was not accepted after session refresh");
+        require(!Files.exists(marker), "refreshed marker was not consumed");
+
+        Files.writeString(marker, "{\"session_id\":\"other-session\"," 
+                + "\"intent\":\"planned_paired_update\",\"created_at\":\""
+                + Instant.now().minusSeconds(3600) + "\"}", StandardCharsets.UTF_8);
+        require(SessionRecoveryService.consumePlannedRestartMarker(root, "session-a",
+                        Instant.now().minusSeconds(3700).toString(), Instant.now().minusSeconds(3650).toString()) == null,
+                "stale update marker was accepted");
+        require(!Files.exists(marker), "stale marker was not consumed");
 
         require("planned_windows_shutdown".equals(
                         SessionRecoveryService.classifyTermination("running", "windows_shutdown_pending", "")),

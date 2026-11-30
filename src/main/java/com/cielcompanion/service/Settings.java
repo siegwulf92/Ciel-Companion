@@ -113,6 +113,7 @@ public class Settings {
     private static long BREEZE_WARMUP_MIN_ENTRIES;
     private static boolean BREEZE_PRIME_OUTPUT;
     private static long BREEZE_DAILY_CREDIT_LIMIT;
+    private static boolean BREEZE_LOCAL_FALLBACK_WHEN_PEER_OFFLINE;
 
     // --- NEW: AI ORCHESTRATION SETTINGS ---
     private static String LLM_PERSONALITY_URL; 
@@ -300,6 +301,8 @@ public class Settings {
             BREEZE_WARMUP_MIN_ENTRIES = Long.parseLong(props.getProperty("breeze.tts.warmupMinEntries", "50"));
             BREEZE_PRIME_OUTPUT = Boolean.parseBoolean(props.getProperty("breeze.tts.primeOutput", "false"));
             BREEZE_DAILY_CREDIT_LIMIT = Long.parseLong(props.getProperty("breeze.tts.dailyCreditLimit", "400"));
+            BREEZE_LOCAL_FALLBACK_WHEN_PEER_OFFLINE = Boolean.parseBoolean(
+                    props.getProperty("breeze.tts.localFallbackWhenPeerOffline", "true"));
 
             AzureUsageTracker.setLimit(AZURE_MONTHLY_LIMIT_HOURS * 3600);
             AzureUsageTracker.setCharacterLimit(AZURE_MONTHLY_LIMIT_CHARACTERS);
@@ -452,6 +455,9 @@ public class Settings {
     public static long getBreezeWarmupMinEntries() { return BREEZE_WARMUP_MIN_ENTRIES; }
     public static boolean isBreezePrimeOutput() { return BREEZE_PRIME_OUTPUT; }
     public static long getBreezeDailyCreditLimit() { return BREEZE_DAILY_CREDIT_LIMIT; }
+    public static boolean isBreezeLocalFallbackWhenPeerOffline() {
+        return BREEZE_LOCAL_FALLBACK_WHEN_PEER_OFFLINE;
+    }
 
     public static String getLlmPersonalityUrl() { return LLM_PERSONALITY_URL; }
     public static String getLlmPersonalityModel() { return LLM_PERSONALITY_MODEL; }

@@ -1219,7 +1219,7 @@ public class HabitTrackerService {
         
         com.cielcompanion.ai.ObserverService.setHasWarnedForFatigue(true);
         
-        String prompt = "[LOCAL_THOUGHT] Master Taylor has been watching media continuously for " + exposureMinutes + 
+        String prompt = "[LOCAL_THOUGHT] The user has been watching media continuously for " + exposureMinutes +
                         " minutes. Generate a concise 1-sentence fatigue warning. " +
                         "If the time is high, be snarky or strict. If it's moderate, be caring. " +
                         "Speak STRICTLY as Manas: Ciel. Start with a bracketed emotion like [Concerned] or [Annoyed].";

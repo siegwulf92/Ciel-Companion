@@ -83,7 +83,7 @@ public final class GameMonitorService {
             return;
         }
 
-        String prompt = "Master Taylor just started playing " + game.displayName() + ". "
+        String prompt = "The user just started playing " + game.displayName() + ". "
                 + "Foreground executable: " + game.process() + ". "
                 + GameLaunchCommentary.grounding(game.displayName()) + " "
                 + history.promptContext() + " "
