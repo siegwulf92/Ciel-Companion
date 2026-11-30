@@ -33,6 +33,7 @@ public class ObserverService {
     private static ScheduledExecutorService observerScheduler;
     
     private static volatile long lastSystemWarningTime = 0;
+    private static volatile long lastSystemPressureSuppressionLogTime = 0;
     private static final com.cielcompanion.service.SystemPressureWindow systemPressure =
             new com.cielcompanion.service.SystemPressureWindow();
     private static volatile String currentForegroundApp = "";
@@ -49,7 +50,13 @@ public class ObserverService {
     // Processes to ignore for System Guardian memory alerts
     private static final Set<String> IGNORED_GUARDIAN_PROCESSES = Set.of(
         "llama-server.exe", "ollama.exe", "ollama_llama_server.exe", 
-        "python.exe", "lmstudio-server.exe", "java.exe", "javaw.exe"
+        "python.exe", "pythonw.exe", "lmstudio-server.exe", "java.exe", "javaw.exe",
+        // Windows maintenance/security work is not an actionable Ciel or user
+        // workload.  Defender commonly appears as MsMpEng.exe while it scans
+        // the large model/cache directories; the idle-process names are also
+        // not a real CPU consumer and must never become spoken alarms.
+        "msmpeng.exe", "msmpengcp.exe", "antimalware service executable",
+        "system idle process", "idle", "idle.exe"
     );
 
     // Quick truncator to stop massive JSON prompts from bloating the AI Context
@@ -131,17 +138,20 @@ public class ObserverService {
         SystemMetrics metrics = SystemMonitor.getSystemMetrics();
         
         // --- 1. Proactive System Guardian (RAM/CPU Overload) ---
-        if (systemPressure.observe(metrics.cpuLoadPercent(), metrics.memoryUsagePercent(), System.currentTimeMillis())
-            && (System.currentTimeMillis() - lastSystemWarningTime > 5 * 60 * 1000)) { 
+        long now = System.currentTimeMillis();
+        if (systemPressure.observe(metrics.cpuLoadPercent(), metrics.memoryUsagePercent(), now)
+            && (now - lastSystemWarningTime > 5 * 60 * 1000)) {
             
             Optional<ProcessInfo> topProc = metrics.memoryUsagePercent() > 95 ? SystemMonitor.getTopProcessByMemory() : SystemMonitor.getTopProcessByCpu();
             
             if (topProc.isPresent()) {
-                String procName = topProc.get().name().toLowerCase();
+                String procName = topProc.get().name() == null ? "" : topProc.get().name().toLowerCase(java.util.Locale.ROOT).trim();
                 
-                // CRITICAL FIX: Do NOT trigger memory alerts if the culprit is an AI model runner
+                // Do not turn Windows maintenance, Defender, or a bogus idle
+                // sample into a spoken interruption.  Keep a concise, cooled
+                // diagnostic so the cause remains visible in the log.
                 if (!IGNORED_GUARDIAN_PROCESSES.contains(procName)) {
-                    lastSystemWarningTime = System.currentTimeMillis();
+                    lastSystemWarningTime = now;
                     
                     
                     // Report measured local pressure directly. A queued model
@@ -155,6 +165,12 @@ public class ObserverService {
                             metrics.cpuLoadPercent(), metrics.memoryUsagePercent());
                     extractAndSpeak(measuredWarning);
                     return; 
+                } else if (now - lastSystemPressureSuppressionLogTime > 5 * 60 * 1000) {
+                    lastSystemPressureSuppressionLogTime = now;
+                    lastSystemWarningTime = now;
+                    System.out.printf(java.util.Locale.ROOT,
+                            "[System Guardian] sustained_pressure_suppressed cpu=%.1f%% ram=%.1f%% top_process=%s reason=background-maintenance%n",
+                            metrics.cpuLoadPercent(), metrics.memoryUsagePercent(), procName);
                 }
             }
         }
