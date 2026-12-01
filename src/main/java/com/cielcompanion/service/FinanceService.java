@@ -557,6 +557,17 @@ public class FinanceService {
         if (!Files.isRegularFile(briefing) || !Files.isRegularFile(portfolio)) return false;
         try {
             String current = Files.readString(briefing);
+            Matcher hashMatcher = Pattern.compile("Portfolio SHA-256: \\*\\*(.*?)\\*\\*",
+                    Pattern.CASE_INSENSITIVE | Pattern.DOTALL).matcher(current);
+            if (hashMatcher.find()) {
+                String currentHash = java.util.HexFormat.of().formatHex(
+                        java.security.MessageDigest.getInstance("SHA-256")
+                                .digest(Files.readAllBytes(portfolio)));
+                // A restored or replaced ledger can have an older mtime but is
+                // still the current source of truth. Do not preserve a root
+                // briefing whose embedded source hash describes another file.
+                if (!hashMatcher.group(1).trim().equalsIgnoreCase(currentHash)) return false;
+            }
             Matcher matcher = Pattern.compile("Source file last modified: \\*\\*(.*?)\\*\\*",
                     Pattern.CASE_INSENSITIVE | Pattern.DOTALL).matcher(current);
             if (!matcher.find()) return false;
@@ -602,6 +613,14 @@ public class FinanceService {
                              (closed ? "Planning for the next market session (verify the exchange calendar before trading).\n\n" : "Market-day review.\n\n") + latestRecommendations + "\n\n" +
                              "## Macro Market Scan\n" +
                              latestMarketScan + (recommendationAlreadyContainsMtg ? "" : "\n\n" + mtgEvidence) + fireProgress;
+
+            if (content.isBlank()
+                    || !content.contains("## Portfolio Data Status")
+                    || !content.contains("## Authoritative portfolio snapshot")
+                    || !content.contains("## Ciel's Portfolio Analysis and Recommendations")) {
+                System.err.println("[Raphael — Financial Analysis] Refusing to write malformed or empty briefing content.");
+                return false;
+            }
 
             String filename = "Briefing_" + reportDate.format(java.time.format.DateTimeFormatter.ofPattern("yyyy_MM_dd")) + ".md";
             Path dailyReport = reportsDir.resolve(filename);
