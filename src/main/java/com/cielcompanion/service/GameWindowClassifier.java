@@ -23,7 +23,8 @@ final class GameWindowClassifier {
         String command = ProcessHandle.of(pid).flatMap(handle -> handle.info().command()).orElse("");
         String lowerCommand = command.toLowerCase(Locale.ROOT).replace('/', '\\');
         String lowerTitle = title.toLowerCase(Locale.ROOT);
-        if (isEmptyEmulator(process, lowerTitle)) return Optional.empty();
+        String emulatorGameTitle = emulatorGameTitle(process, title);
+        if (emulatorGameTitle != null && emulatorGameTitle.isBlank()) return Optional.empty();
         String kingdomHeartsGame = kingdomHeartsGame(process);
         // The 1.5+2.5 ReMIX collection window is a launcher/menu, not a
         // playable title. Wait for the actual game executable (for example
@@ -35,7 +36,7 @@ final class GameWindowClassifier {
 
         boolean gamePath = lowerCommand.contains("\\steamapps\\common\\")
                 || lowerCommand.contains("\\epic games\\") || lowerCommand.contains("\\xboxgames\\");
-        boolean knownExecutable = kingdomHeartsGame != null || process.matches("(?i).*(-win64-shipping|kingdom.?hearts|khfm|eldenring|helldivers2|r5apex|rocketleague|retroarch|xemu|pcsx2(-qt)?|rpcs3|ryujinx|yuzu|cemu|citra-qt|project64|desmume|duckstation-qt|dolphin|minecraft.windows)\\.exe");
+        boolean knownExecutable = kingdomHeartsGame != null || emulatorGameTitle != null || process.matches("(?i).*(-win64-shipping|kingdom.?hearts|khfm|eldenring|helldivers2|r5apex|rocketleague|retroarch|xemu|pcsx2(-qt)?|rpcs3|ryujinx|yuzu|cemu|citra-qt|project64|desmume|duckstation-qt|dolphin|minecraft.windows)\\.exe");
         AppProfile profile = AppProfilerService.identifyActiveApp(process, title);
         boolean profiled = profile != null && "Game".equalsIgnoreCase(profile.category()) && !profile.isLauncher()
                 && (process.equalsIgnoreCase(profile.processName()) || gamePath || knownExecutable);
@@ -47,6 +48,7 @@ final class GameWindowClassifier {
 
         String name = kingdomHeartsGame != null ? kingdomHeartsGame
                 : kingdomHearts ? "Kingdom Hearts Final Mix"
+                : emulatorGameTitle != null ? emulatorGameTitle
                 : minecraft ? "Minecraft"
                 : profiled ? profile.displayName()
                 : gamePath ? gameFolder(command)
@@ -87,9 +89,16 @@ final class GameWindowClassifier {
         return collectionTitle && !process.equals("khfm.exe");
     }
 
-    private static boolean isEmptyEmulator(String process, String title) {
-        if (!process.matches("(?i)(pcsx2(-qt)?|rpcs3|ryujinx|yuzu|dolphin|xemu|retroarch)\\.exe")) return false;
-        return title.isBlank() || title.matches("(?i)^(pcsx2|rpcs3|ryujinx|yuzu|dolphin|xemu|retroarch)( .*?)?$" );
+    private static String emulatorGameTitle(String process, String title) {
+        if (!process.matches("(?i)(pcsx2(-qt)?|rpcs3|ryujinx|yuzu|dolphin|xemu|retroarch|cemu|citra-qt|project64|desmume|duckstation-qt)\\.exe")) {
+            return null;
+        }
+        String host = process.replaceFirst("(?i)(?:-qt)?\\.exe$", "");
+        String versionedHost = "(?i)" + host + "(?:\\s+v?\\d[\\w.+-]*)?(?:\\s+\\([^)]*\\))?";
+        if (title.trim().matches(versionedHost)) return "";
+        String game = title.replaceFirst("^" + versionedHost + "\\s*[|:–—-]\\s+", "").trim();
+        if (game.matches("(?i)^(settings|configuration|game list|library|main menu)(?:\\s*[|:–—-].*)?$")) return "";
+        return game;
     }
 
     private static String gameFolder(String command) {

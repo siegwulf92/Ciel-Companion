@@ -36,6 +36,13 @@ public class GameWindowClassifierRegression {
             throw new AssertionError("A document title became a game");
         if (GameWindowClassifier.identify(metrics("chrome.exe", "Kingdom Hearts Final Mix - YouTube")).isPresent())
             throw new AssertionError("A browser title became a game");
+        if (GameWindowClassifier.identify(metrics("pcsx2-qt.exe", "PCSX2 2.4.0")).isPresent())
+            throw new AssertionError("Emulator library became a game");
+        if (GameWindowClassifier.identify(metrics("pcsx2-qt.exe", "PCSX2 2.4.0 | Settings")).isPresent())
+            throw new AssertionError("Emulator settings became a game");
+        var emulated = GameWindowClassifier.identify(metrics("pcsx2-qt.exe", "PCSX2 2.4.0 | Final Fantasy X"));
+        if (emulated.isEmpty() || !emulated.get().displayName().equals("Final Fantasy X"))
+            throw new AssertionError("Emulator overlay hid the active game title");
         System.out.println("Game window regressions passed: KH detected; launcher, overlay, notes and browser ignored.");
     }
 }
