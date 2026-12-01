@@ -1,5 +1,7 @@
 package com.cielcompanion.service;
 
+import com.cielcompanion.util.RuntimeProfile;
+
 import com.cielcompanion.ai.AIEngine;
 import com.cielcompanion.util.ProjectPaths;
 import com.cielcompanion.ai.SkillManager;
@@ -54,6 +56,10 @@ public class SkillCrafterService {
     }
 
     public static void synthesizeNewSkill(String intendedName, String taskDescription, boolean isSilent) {
+        if (RuntimeProfile.isPublicBuild()) {
+            if (!isSilent) SpeechService.speak("Skill creation and source repair are disabled in this runtime profile.");
+            return;
+        }
         if (ShortTermMemoryService.getMemory().isInGamingSession()) {
             if (!isSilent) {
                 SpeechService.speakPreformatted("[Concerned] I cannot dedicate resources to logic synthesis while you are in an active gaming session.");

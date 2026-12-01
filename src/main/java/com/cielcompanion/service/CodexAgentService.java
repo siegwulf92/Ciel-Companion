@@ -1,5 +1,7 @@
 package com.cielcompanion.service;
 
+import com.cielcompanion.util.RuntimeProfile;
+
 import com.cielcompanion.ai.AIEngine;
 import com.cielcompanion.memory.Fact;
 import com.cielcompanion.memory.MemoryService;
@@ -56,6 +58,10 @@ public final class CodexAgentService {
     private CodexAgentService() {}
 
     public static void initialize() {
+        if (RuntimeProfile.isPublicBuild()) {
+            System.out.println("[Codex] Scheduled agent maintenance is disabled in the public runtime profile.");
+            return;
+        }
         scheduler.execute(CodexAgentService::runRecoveryReviewIfPending);
         scheduler.scheduleWithFixedDelay(CodexAgentService::runDailyReviewIfDue, 10, 60, TimeUnit.MINUTES);
         System.out.println("[Raphael — Daily System Health] Codex health review scheduled; maximum one review attempt per day.");
@@ -96,6 +102,10 @@ public final class CodexAgentService {
 
     /** Runs only after an explicit user request. Edits are enabled only when the request asks to change code/files. */
     public static CompletableFuture<String> runUserTask(String task, boolean allowWorkspaceEdits) {
+        if (allowWorkspaceEdits && RuntimeProfile.isPublicBuild()) {
+            return CompletableFuture.failedFuture(new IllegalStateException(
+                    "Workspace edits through Codex are disabled in the public runtime profile."));
+        }
         if (task == null || task.isBlank()) return CompletableFuture.failedFuture(new IllegalArgumentException("Codex task is empty."));
         return CompletableFuture.supplyAsync(() -> {
             if (!codexBusy.compareAndSet(false, true)) throw new IllegalStateException("Codex is already handling a task.");

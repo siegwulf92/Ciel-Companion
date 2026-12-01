@@ -1,6 +1,7 @@
 package com.cielcompanion.ai;
 
 import com.cielcompanion.util.ProjectPaths;
+import com.cielcompanion.util.RuntimeProfile;
 
 import com.cielcompanion.memory.Fact;
 import com.cielcompanion.memory.MemoryService;
@@ -23,6 +24,7 @@ public class SkillEvolutionEngine {
     private static ScheduledExecutorService evolutionScheduler;
 
     public static void initialize() {
+        if (RuntimeProfile.isPublicBuild()) return;
         evolutionScheduler = Executors.newSingleThreadScheduledExecutor();
         evolutionScheduler.scheduleWithFixedDelay(SkillEvolutionEngine::attemptEvolution, 2, 1440, TimeUnit.MINUTES);
         evolutionScheduler.scheduleWithFixedDelay(SkillEvolutionEngine::attemptInnovation, 60, 10080, TimeUnit.MINUTES);

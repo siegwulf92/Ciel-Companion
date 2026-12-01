@@ -1,6 +1,7 @@
 package com.cielcompanion.ai;
 
 import com.cielcompanion.util.ProjectPaths;
+import com.cielcompanion.util.RuntimeProfile;
 
 import com.cielcompanion.CielState;
 import com.cielcompanion.service.SpeechService;
@@ -43,6 +44,7 @@ public class SkillManager {
 
     // Used primarily by the Skill Evolution Engine for merges
     public static void saveSkill(String skillName, String scriptContent) {
+        if (RuntimeProfile.isPublicBuild()) return;
         try {
             String safeName = skillName.toLowerCase().replaceAll("[^a-z0-9_]", "_");
             String fileName = safeName + ".ps1"; // Defaulting to PS1 for evolved merges
@@ -67,6 +69,7 @@ public class SkillManager {
     }
 
     public static void deleteSkill(String exactSkillName) {
+        if (RuntimeProfile.isPublicBuild()) return;
         try {
             // Read metadata to find the exact script file to delete
             Path metaPath = SKILLS_DIR.resolve(exactSkillName + ".json");
@@ -89,6 +92,7 @@ public class SkillManager {
     }
 
     public static String getAvailableSkillsString() {
+        if (RuntimeProfile.isPublicBuild()) return "None";
         File folder = SKILLS_DIR.toFile();
         File[] metaFiles = folder.listFiles((dir, name) -> name.endsWith(".json"));
         
@@ -111,6 +115,7 @@ public class SkillManager {
 
     public static Map<String, String> getAllSkillsDecrypted() {
         Map<String, String> skills = new HashMap<>();
+        if (RuntimeProfile.isPublicBuild()) return skills;
         File folder = SKILLS_DIR.toFile();
         File[] metaFiles = folder.listFiles((dir, name) -> name.endsWith(".json"));
         
@@ -140,6 +145,7 @@ public class SkillManager {
     }
 
     public static String matchSkill(String input) {
+        if (RuntimeProfile.isPublicBuild()) return null;
         File folder = SKILLS_DIR.toFile();
         String lowerInput = input.toLowerCase().replace("the ", "").trim(); 
         
@@ -163,6 +169,11 @@ public class SkillManager {
     }
 
     public static void executeSkill(String exactSkillName, String arguments, Runnable onComplete) {
+        if (RuntimeProfile.isPublicBuild()) {
+            System.out.println("[Skills] Legacy script execution is disabled in the public runtime profile.");
+            if (onComplete != null) onComplete.run();
+            return;
+        }
         Path metaPath = SKILLS_DIR.resolve(exactSkillName + ".json");
 
         if (!Files.exists(metaPath)) {
