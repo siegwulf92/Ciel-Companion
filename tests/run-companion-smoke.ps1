@@ -1,11 +1,70 @@
-param([Parameter(Mandatory)][string]$Jar)
+param([Parameter(Mandatory)][string]$Jar, [string]$Python)
+
 $ErrorActionPreference = 'Stop'
 $jarPath = (Resolve-Path -LiteralPath $Jar).Path
-$classes = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ('ciel-smoke-' + [guid]::NewGuid()))
-$cases = 'SystemPressureRegression','PhonokanaRetryRegression'
-foreach ($case in $cases) {
-    & javac -encoding UTF-8 -cp $jarPath -d $classes.FullName (Join-Path $PSScriptRoot "$case.java")
-    if ($LASTEXITCODE) { throw "Could not compile $case" }
-    & java -cp ($classes.FullName + [IO.Path]::PathSeparator + $jarPath) $case
-    if ($LASTEXITCODE) { throw "$case failed" }
+$cases = @(
+    'AstronomyVisibilityRegression',
+    'com.cielcompanion.service.GameLaunchDeliveryRegression',
+    'com.cielcompanion.service.GameWindowClassifierRegression',
+    'MediaObservationRegression',
+    'MusicMediaRegression',
+    'PhonokanaRetryRegression',
+    'SpeechPulseRegression',
+    'SystemGuardianProcessRegression',
+    'SystemPressureRegression',
+    'ViewingProgressRegression'
+)
+$jvmOptions = @()
+if ([Environment]::OSVersion.Platform -eq 'Win32NT') {
+    if (!$Python) {
+        $Python = (Get-Command python.exe -CommandType Application -ErrorAction Stop).Source
+    }
+    $pythonPath = (Resolve-Path -LiteralPath $Python).Path
+    $jvmOptions += "-Dciel.python=$pythonPath"
+    $cases += 'WindowlessProcessRegression'
+}
+$sources = foreach ($case in $cases) {
+    $file = ($case -split '\.')[-1] + '.java'
+    (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot $file)).Path
+}
+
+$tempRoot = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath([IO.Path]::GetTempPath()))
+$profileFixture = 'IdleAutoLockRegression'
+$sources += (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot 'LocalRouterAuthRegression.java')).Path
+$sources += (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "$profileFixture.java")).Path
+$classes = [IO.Path]::GetFullPath((Join-Path $tempRoot ('ciel-smoke-' + [guid]::NewGuid().ToString('N'))))
+if ([IO.Path]::GetDirectoryName($classes) -ne $tempRoot) {
+    throw 'Smoke test directory is outside the temporary directory'
+}
+[IO.Directory]::CreateDirectory($classes) | Out-Null
+try {
+    & javac -encoding UTF-8 -cp $jarPath -d $classes @sources
+    if ($LASTEXITCODE) { throw 'Could not compile the companion smoke checks' }
+    $classpath = $classes + [IO.Path]::PathSeparator + $jarPath
+    foreach ($case in $cases) {
+        & java @jvmOptions -cp $classpath $case
+        if ($LASTEXITCODE) { throw "$case failed" }
+    }
+    $profileRoot = Join-Path $classes 'public-profile'
+    [IO.Directory]::CreateDirectory((Join-Path $profileRoot '.local')) | Out-Null
+    [IO.File]::WriteAllText((Join-Path $profileRoot '.local/public-runtime'), 'public')
+    $savedProfile = $env:CIEL_PROFILE_PATH
+    $savedSecrets = $env:CIEL_SECRETS_PATH
+    try {
+        $env:CIEL_PROFILE_PATH = Join-Path $profileRoot 'profile.properties'
+        $env:CIEL_SECRETS_PATH = Join-Path $profileRoot 'secrets.properties'
+        & java "-Dciel.root=$profileRoot" -cp $classpath LocalRouterAuthRegression
+        if ($LASTEXITCODE) { throw 'Public router credential transport regression failed' }
+        & java "-Dciel.root=$profileRoot" -cp $classpath $profileFixture false
+        if ($LASTEXITCODE) { throw 'Public profile enabled automatic lock by default' }
+        [IO.File]::WriteAllText($env:CIEL_PROFILE_PATH, "ciel.idleAutoLock.enabled=true")
+        & java "-Dciel.root=$profileRoot" -cp $classpath $profileFixture true
+        if ($LASTEXITCODE) { throw 'Public profile failed to honor explicit lock opt-in' }
+    } finally {
+        $env:CIEL_PROFILE_PATH = $savedProfile
+        $env:CIEL_SECRETS_PATH = $savedSecrets
+    }
+    Write-Output "Companion smoke checks passed: $($cases.Count + 3)"
+} finally {
+    [IO.Directory]::Delete($classes, $true)
 }

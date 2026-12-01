@@ -1,5 +1,7 @@
 package com.cielcompanion.service;
 
+import com.cielcompanion.util.RuntimeProfile;
+
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
@@ -46,6 +48,7 @@ public class Settings {
     private static int PHASE2_THRESHOLD_MIN;
     private static int PHASE3_THRESHOLD_MIN;
     private static int PHASE4_THRESHOLD_MIN;
+    private static volatile boolean IDLE_AUTO_LOCK_ENABLED;
     private static int PHASE1_MIN_GAP_SEC;
     private static int PHASE1_MAX_GAP_SEC;
     private static int PHASE2_MIN_GAP_SEC;
@@ -221,6 +224,8 @@ public class Settings {
             PHASE2_THRESHOLD_MIN = Integer.parseInt(props.getProperty("ciel.phase2ThresholdMin", "10"));
             PHASE3_THRESHOLD_MIN = Integer.parseInt(props.getProperty("ciel.phase3ThresholdMin", "20"));
             PHASE4_THRESHOLD_MIN = Integer.parseInt(props.getProperty("ciel.phase4ThresholdMin", "27"));
+            IDLE_AUTO_LOCK_ENABLED = Boolean.parseBoolean(props.getProperty("ciel.idleAutoLock.enabled",
+                    Boolean.toString(!RuntimeProfile.isPublicBuild())).trim());
 
             PHASE1_MIN_GAP_SEC = Integer.parseInt(props.getProperty("ciel.phase1MinGapSec", "240"));
             PHASE1_MAX_GAP_SEC = Integer.parseInt(props.getProperty("ciel.phase1MaxGapSec", "360"));
@@ -401,6 +406,7 @@ public class Settings {
     public static int getPhase2ThresholdMin() { return PHASE2_THRESHOLD_MIN; }
     public static int getPhase3ThresholdMin() { return PHASE3_THRESHOLD_MIN; }
     public static int getPhase4ThresholdMin() { return PHASE4_THRESHOLD_MIN; }
+    public static boolean isIdleAutoLockEnabled() { return IDLE_AUTO_LOCK_ENABLED; }
     public static int getPhase1MinGapSec() { return PHASE1_MIN_GAP_SEC; }
     public static int getPhase1MaxGapSec() { return PHASE1_MAX_GAP_SEC; }
     public static int getPhase2MinGapSec() { return PHASE2_MIN_GAP_SEC; }

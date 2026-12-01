@@ -1,5 +1,7 @@
 package com.cielcompanion.service;
 
+import com.cielcompanion.util.LocalRouter;
+
 import com.cielcompanion.CielCompanion;
 import com.cielcompanion.service.Settings;
 import com.cielcompanion.CielState;
@@ -130,7 +132,7 @@ public class CielController {
             ShortTermMemory memory = ShortTermMemoryService.getMemory();
             SystemMetrics metrics = SystemMonitor.getSystemMetrics();
             if (metrics.idleTimeMinutes() < 2) laptopLockRequested = false;
-            if (!laptopLockRequested && metrics.idleTimeMinutes() >= Settings.getPhase2ThresholdMin()
+            if (Settings.isIdleAutoLockEnabled() && !laptopLockRequested && metrics.idleTimeMinutes() >= Settings.getPhase2ThresholdMin()
                     && !metrics.isPlayingMedia() && !"Media".equalsIgnoreCase(HabitTrackerService.getCurrentCategory())
                     && !memory.isInGamingSession()
                     && "laptop".equalsIgnoreCase(DeviceProfileService.getSnapshot().has("form_factor")
@@ -356,7 +358,7 @@ public class CielController {
     private static boolean isEmotionRouterReady() {
         HttpURLConnection connection = null;
         try {
-            connection = (HttpURLConnection) new URL("http://127.0.0.1:8000/docs").openConnection();
+            connection = LocalRouter.open(new URL("http://127.0.0.1:8000" + LocalRouter.readinessPath()));
             connection.setConnectTimeout(250);
             connection.setReadTimeout(250);
             connection.setRequestMethod("GET");
@@ -534,7 +536,12 @@ public class CielController {
         List<DialogueLine> chunks = LineManager.getPhase4Chunks();
         SpeechService.speakSequentially(chunks, 3000, true, () -> {
             if (ShortTermMemoryService.getMemory().isInPhase4Monologue()) {
-                checkBlockersAndLogout();
+                if (Settings.isIdleAutoLockEnabled()) {
+                    checkBlockersAndLogout();
+                } else {
+                    CielState.setFinalPlayed(true);
+                    ShortTermMemoryService.getMemory().setInPhase4Monologue(false);
+                }
             }
         });
     }
@@ -562,6 +569,7 @@ public class CielController {
 
     private static void executeLogoutSequence() {
         if (!ShortTermMemoryService.getMemory().isInPhase4Monologue()) return;
+        if (!Settings.isIdleAutoLockEnabled()) return;
 
         System.out.println("Ciel Debug: Initiating idle session lock. Background tasks remain active.");
 
@@ -571,7 +579,7 @@ public class CielController {
             System.out.println("Ciel Debug: Writing final diary entry for idle logout...");
             VaultService.generateSystemDiaryEntryBlocking("Master was idle for an extended period. Locking the Windows session while Ciel continues background monitoring.", false);
             
-            if (!ShortTermMemoryService.getMemory().isInPhase4Monologue()) {
+            if (!Settings.isIdleAutoLockEnabled() || !ShortTermMemoryService.getMemory().isInPhase4Monologue()) {
                 System.out.println("Ciel Debug: Logout interrupted during diary generation. Aborting.");
                 return;
             }
@@ -588,7 +596,9 @@ public class CielController {
             logoutScheduler = Executors.newSingleThreadScheduledExecutor();
 
             logoutScheduler.schedule(() -> {
-                if (SystemMonitor.getSystemMetrics().idleTimeMinutes() >= Settings.getPhase4ThresholdMin() && ShortTermMemoryService.getMemory().isInPhase4Monologue()) {
+                if (Settings.isIdleAutoLockEnabled()
+                        && SystemMonitor.getSystemMetrics().idleTimeMinutes() >= Settings.getPhase4ThresholdMin()
+                        && ShortTermMemoryService.getMemory().isInPhase4Monologue()) {
                     System.out.println("Ciel Debug: 30s mark. Locking Windows while keeping Ciel alive.");
                     WindowsApiService.INSTANCE.LockWorkStation();
                 } else {
@@ -613,7 +623,7 @@ public class CielController {
     private static String getPendingMediaCommentary() {
         try {
             URL url = new URL("http://127.0.0.1:8000/get_pending_media_commentary");
-            HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+            HttpURLConnection conn = LocalRouter.open(url);
             conn.setRequestMethod("GET");
             conn.setConnectTimeout(500); // Fail instantly if Python is locked
             conn.setReadTimeout(500);

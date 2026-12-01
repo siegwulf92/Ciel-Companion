@@ -12,6 +12,9 @@ jobs:
           distribution: temurin
           java-version: '21'
           cache: maven
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - run: mvn -B package
       - shell: pwsh
         run: ./tests/run-companion-smoke.ps1 -Jar ./target/ciel-idle-companion-1.0-SNAPSHOT.jar

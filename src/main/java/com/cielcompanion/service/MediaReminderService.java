@@ -1,5 +1,7 @@
 package com.cielcompanion.service;
 
+import com.cielcompanion.util.LocalRouter;
+
 import com.cielcompanion.memory.Fact;
 import com.cielcompanion.memory.MemoryService;
 import com.google.gson.JsonObject;
@@ -109,7 +111,7 @@ public final class MediaReminderService {
         try {
             String query = "series=" + URLEncoder.encode(series, StandardCharsets.UTF_8)
                     + "&season=" + season + "&episode=" + episode;
-            connection = (HttpURLConnection) URI.create("http://127.0.0.1:8000/media_followup?" + query).toURL().openConnection();
+            connection = LocalRouter.open(URI.create("http://127.0.0.1:8000/media_followup?" + query).toURL());
             connection.setConnectTimeout(1500);
             connection.setReadTimeout(3000);
             connection.setRequestMethod("GET");

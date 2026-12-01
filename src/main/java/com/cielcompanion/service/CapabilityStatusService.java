@@ -1,5 +1,7 @@
 package com.cielcompanion.service;
 
+import com.cielcompanion.util.LocalRouter;
+
 import com.cielcompanion.util.ProjectPaths;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonObject;
@@ -96,7 +98,7 @@ public final class CapabilityStatusService {
 
     private static String httpStatus(String endpoint) {
         try {
-            HttpURLConnection connection = (HttpURLConnection) new URL(endpoint).openConnection();
+            HttpURLConnection connection = LocalRouter.open(new URL(endpoint));
             connection.setConnectTimeout(1200); connection.setReadTimeout(1500); connection.setRequestMethod("GET");
             int code = connection.getResponseCode(); connection.disconnect();
             return code == 200 ? "available" : "degraded";

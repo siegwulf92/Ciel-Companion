@@ -1,5 +1,7 @@
 package com.cielcompanion.service;
 
+import com.cielcompanion.util.LocalRouter;
+
 import com.cielcompanion.ai.AIEngine;
 
 import java.nio.file.Files;
@@ -377,7 +379,7 @@ public class FinanceService {
     private static int probeRouterEndpoint(String path) {
         java.net.HttpURLConnection connection = null;
         try {
-            connection = (java.net.HttpURLConnection) new java.net.URL("http://127.0.0.1:8000" + path).openConnection();
+            connection = LocalRouter.open(new java.net.URL("http://127.0.0.1:8000" + path));
             connection.setConnectTimeout(1000);
             connection.setReadTimeout(1500);
             connection.setRequestMethod("GET");

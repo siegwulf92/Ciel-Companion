@@ -1,5 +1,7 @@
 package com.cielcompanion.ai;
 
+import com.cielcompanion.util.LocalRouter;
+
 import com.cielcompanion.CielState;
 import com.cielcompanion.memory.Fact;
 import com.cielcompanion.memory.MemoryService;
@@ -37,6 +39,7 @@ import java.util.UUID;
 public class AIEngine {
 
     private static final HttpClient httpClient = HttpClient.newBuilder()
+            .proxy(java.net.ProxySelector.of(null))
             .connectTimeout(Duration.ofHours(24))
             .build();
     private static final Gson gson = new Gson();
@@ -70,8 +73,7 @@ public class AIEngine {
                 String url = "http://localhost:8000/set_gaming_mode";
                 JsonObject payload = new JsonObject();
                 payload.addProperty("is_gaming", isGaming);
-                HttpRequest request = HttpRequest.newBuilder()
-                    .uri(URI.create(url))
+                HttpRequest request = LocalRouter.request(URI.create(url))
                     .header("Content-Type", "application/json")
                     .timeout(Duration.ofSeconds(3))
                     .POST(HttpRequest.BodyPublishers.ofString(gson.toJson(payload), StandardCharsets.UTF_8))
@@ -192,8 +194,7 @@ public class AIEngine {
             JsonObject payload = new JsonObject();
             payload.addProperty("text", englishText);
             try {
-                HttpRequest request = HttpRequest.newBuilder()
-                        .uri(URI.create(url))
+                HttpRequest request = LocalRouter.request(URI.create(url))
                         .header("Content-Type", "application/json")
                         .timeout(Duration.ofSeconds(PHONOKANA_ATTEMPT_TIMEOUT_SECONDS))
                         .POST(HttpRequest.BodyPublishers.ofString(gson.toJson(payload), StandardCharsets.UTF_8))
@@ -323,8 +324,7 @@ public class AIEngine {
 
         ensureLiteLlmProvider(payload);
 
-        HttpRequest request = HttpRequest.newBuilder()
-                .uri(URI.create(url))
+        HttpRequest request = LocalRouter.request(URI.create(url))
                 .header("Content-Type", "application/json")
                 .timeout(isTimeSensitiveMediaTask(taskIntent) ? Duration.ofMinutes(3)
                         : "Game Launch Commentary".equals(taskIntent) ? Duration.ofSeconds(30)
@@ -360,8 +360,7 @@ public class AIEngine {
             JsonObject payload = ModelManager.buildPayload(ModelManager.ModelTier.PERSONALITY, systemContext, userMessage, false);
             ensureLiteLlmProvider(payload);
 
-            HttpRequest request = HttpRequest.newBuilder()
-                    .uri(URI.create(url))
+            HttpRequest request = LocalRouter.request(URI.create(url))
                     .header("Content-Type", "application/json")
                     // CRITICAL FIX: Extremely fast 15-second timeout for UI interaction tracking so it doesn't freeze the system shutdown
                     .timeout(Duration.ofSeconds(15))
@@ -432,8 +431,7 @@ public class AIEngine {
         payload.addProperty("model", groundedLore ? "auto" : "local");
         payload.addProperty("task_intent", groundedLore ? "Grounded Lore Answer" : "Local Reflex Dialogue");
 
-        HttpRequest request = HttpRequest.newBuilder()
-                .uri(URI.create(url))
+        HttpRequest request = LocalRouter.request(URI.create(url))
                 .header("Content-Type", "application/json")
                 .timeout(Duration.ofMinutes(15))
                 .POST(HttpRequest.BodyPublishers.ofString(gson.toJson(payload), StandardCharsets.UTF_8))
@@ -478,8 +476,7 @@ public class AIEngine {
         JsonObject payload = ModelManager.buildPayload(ModelManager.ModelTier.EVALUATOR, systemContext, "TRANSCRIPT:\n" + transcriptBuffer, false);
         ensureLiteLlmProvider(payload);
 
-        HttpRequest request = HttpRequest.newBuilder()
-                .uri(URI.create(url))
+        HttpRequest request = LocalRouter.request(URI.create(url))
                 .header("Content-Type", "application/json")
                 .timeout(requestTimeout)
                 .POST(HttpRequest.BodyPublishers.ofString(gson.toJson(payload), StandardCharsets.UTF_8))
@@ -506,8 +503,7 @@ public class AIEngine {
         String url = ModelManager.getUrlForTier(ModelManager.ModelTier.LOGIC);
         JsonObject payload = buildPayloadWithHistory(ModelManager.ModelTier.LOGIC, systemContext, false);
 
-        HttpRequest request = HttpRequest.newBuilder()
-                .uri(URI.create(url))
+        HttpRequest request = LocalRouter.request(URI.create(url))
                 .header("Content-Type", "application/json")
                 .timeout(Duration.ofMinutes(15))
                 .POST(HttpRequest.BodyPublishers.ofString(gson.toJson(payload), StandardCharsets.UTF_8))
@@ -556,8 +552,7 @@ public class AIEngine {
 
         payload.add("messages", messages);
 
-        HttpRequest request = HttpRequest.newBuilder()
-                .uri(URI.create(url))
+        HttpRequest request = LocalRouter.request(URI.create(url))
                 .header("Content-Type", "application/json")
                 .timeout(Duration.ofMinutes(15))
                 .POST(HttpRequest.BodyPublishers.ofString(gson.toJson(payload), StandardCharsets.UTF_8))
@@ -626,8 +621,7 @@ public class AIEngine {
 
         payload.add("messages", messages);
 
-        HttpRequest request = HttpRequest.newBuilder()
-                .uri(URI.create(url))
+        HttpRequest request = LocalRouter.request(URI.create(url))
                 .header("Content-Type", "application/json")
                 .timeout(Duration.ofMinutes(15))
                 .POST(HttpRequest.BodyPublishers.ofString(gson.toJson(payload), StandardCharsets.UTF_8))

@@ -1,5 +1,7 @@
 package com.cielcompanion.service;
 
+import com.cielcompanion.util.LocalRouter;
+
 import com.cielcompanion.util.RuntimeProfile;
 
 import com.cielcompanion.ai.AIEngine;
@@ -175,7 +177,7 @@ public class SkillCrafterService {
                 Files.writeString(keyFile, key, StandardCharsets.UTF_8, java.nio.file.StandardOpenOption.CREATE_NEW);
             }
             String key = Files.readString(keyFile, StandardCharsets.UTF_8).trim();
-            connection = (java.net.HttpURLConnection) new java.net.URL("http://localhost:8000/repair_media_contract").openConnection();
+            connection = LocalRouter.open(new java.net.URL("http://localhost:8000/repair_media_contract"));
             connection.setRequestMethod("POST");
             connection.setConnectTimeout(3000);
             connection.setReadTimeout(14 * 60 * 1000);

@@ -1,5 +1,7 @@
 package com.cielcompanion.service;
 
+import com.cielcompanion.util.LocalRouter;
+
 import com.cielcompanion.CielState;
 import com.cielcompanion.ai.AIEngine;
 import com.cielcompanion.memory.Fact;
@@ -648,7 +650,7 @@ public class HabitTrackerService {
         try {
             String encodedTitle = java.net.URLEncoder.encode(cleanTitleForPython, "UTF-8");
             URL url = new URL("http://localhost:" + Integer.getInteger("ciel.routerPort", 8000) + "/active_media_data?title=" + encodedTitle + "&platform=" + platform + "&deep_scrape=" + deepScrape + "&identity_only=" + identityOnly);
-            HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+            HttpURLConnection conn = LocalRouter.open(url);
             conn.setRequestMethod("GET");
             conn.setConnectTimeout(3000);
             

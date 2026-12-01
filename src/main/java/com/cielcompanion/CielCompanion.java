@@ -1,5 +1,7 @@
 package com.cielcompanion;
 
+import com.cielcompanion.util.LocalRouter;
+
 import com.cielcompanion.dnd.CombatTrackerService;
 import com.cielcompanion.dnd.DndCampaignService;
 import com.cielcompanion.dnd.LoreService;
@@ -376,6 +378,7 @@ public class CielCompanion {
             ProcessBuilder pb = new ProcessBuilder(python,
                     ProjectPaths.root().resolve("OpenJarvis-main/openjarvis.py").toString(), Long.toString(javaPid));
             pb.directory(ProjectPaths.root().resolve("OpenJarvis-main").toFile());
+            LocalRouter.configureChild(pb);
             pb.redirectErrorStream(true); 
             
             jarvisProcess = pb.start();
@@ -433,10 +436,15 @@ public class CielCompanion {
         }
         try {
             System.out.println("Ciel Debug: Sending graceful shutdown signal to OpenJarvis...");
-            java.net.HttpURLConnection connection = (java.net.HttpURLConnection) new java.net.URL("http://localhost:8000/shutdown").openConnection();
+            java.net.HttpURLConnection connection = LocalRouter.open(new java.net.URL("http://localhost:8000/shutdown"));
             connection.setRequestMethod("POST");
             connection.setConnectTimeout(2500);
             connection.setReadTimeout(2500);
+            if (com.cielcompanion.util.RuntimeProfile.isPublicBuild()) {
+                connection.setDoOutput(true);
+                connection.setFixedLengthStreamingMode(0);
+                connection.getOutputStream().close();
+            }
             int status = connection.getResponseCode();
             System.out.println("Ciel Debug: OpenJarvis shutdown endpoint returned HTTP " + status + ".");
             connection.disconnect();
@@ -478,7 +486,7 @@ public class CielCompanion {
 
     private static boolean isJarvisAlive() {
         try {
-            java.net.HttpURLConnection connection = (java.net.HttpURLConnection) new java.net.URL("http://localhost:8000/docs").openConnection();
+            java.net.HttpURLConnection connection = LocalRouter.open(new java.net.URL("http://localhost:8000" + LocalRouter.readinessPath()));
             connection.setRequestMethod("GET");
             connection.setConnectTimeout(1000);
             connection.setReadTimeout(1000);

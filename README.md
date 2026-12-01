@@ -2,6 +2,24 @@
 Ciel Companion
 Welcome to Ciel Companion, a proactive, ambient AI assistant designed to bring your desktop to life. Ciel observes your activity, keeps you company during idle moments, and provides timely, context-aware information, all with a unique personality.
 
+## Development builds and distribution
+
+This repository contains the Java companion. GitHub paired releases provide the
+Java component for existing Ciel installations. They require the matching Python
+core, launcher, and runtime configuration. A standalone Windows installer for
+first-time testers is still in preparation.
+
+To build and run the companion regression checks from source, use JDK 21, Maven
+PowerShell, and a Python 3.12 interpreter on Windows. Run these commands from the repository root.
+
+```powershell
+mvn -B package
+./tests/run-companion-smoke.ps1 -Jar ./target/ciel-idle-companion-1.0-SNAPSHOT.jar
+```
+
+The smoke runner uses an isolated temporary class directory and fails on a
+missing fixture, compilation error, or failed regression.
+
 How Ciel Works: Core Features
 Ciel is built on a modular system that allows her to be aware of you and your digital environment.
 
@@ -16,7 +34,7 @@ Phase 2 (Restless): As more time passes, she becomes a bit restless, and her dia
 
 Phase 3 (Impatient): Ciel becomes notably impatient, questioning your absence. Her mood is Impatient (Orange).
 
-Phase 4 (Annoyed): After a long period of inactivity, Ciel becomes annoyed, delivering a monologue and initiating a security log-off warning. Her mood is Annoyed (Red).
+Phase 4 (Annoyed): After a long period of inactivity, Ciel becomes annoyed, delivering a monologue. The public profile leaves automatic Windows locking off unless you enable `ciel.idleAutoLock.enabled`. Her mood is Annoyed (Red).
 
 2. Application Awareness
 Ciel can recognize when you launch specific applications, especially games. She does this using a robust, two-tiered system:
