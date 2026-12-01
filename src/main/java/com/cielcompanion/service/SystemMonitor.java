@@ -129,9 +129,7 @@ public class SystemMonitor {
         long realIdleMs = System.currentTimeMillis() - virtualIdleStartTime;
         long idleMin = realIdleMs / 60000;
 
-        int activePid = WindowsApiService.INSTANCE.GetForegroundWindow() != null 
-            ? getPidFromHwnd(WindowsApiService.INSTANCE.GetForegroundWindow()) 
-            : 0;
+        int activePid = foregroundProcessId();
         
         String activeProcName = activePid > 0 ? WindowsApiService.getProcessName(activePid) : "Unknown";
         String activeTitle = WindowsApiService.getActiveWindowTitle(WindowsApiService.INSTANCE.GetForegroundWindow());
@@ -204,6 +202,11 @@ public class SystemMonitor {
         } catch (RuntimeException ignored) {
             return Set.of();
         }
+    }
+
+    static int foregroundProcessId() {
+        var window = WindowsApiService.INSTANCE.GetForegroundWindow();
+        return window == null ? 0 : getPidFromHwnd(window);
     }
 
     private static int getPidFromHwnd(com.sun.jna.platform.win32.WinDef.HWND hwnd) {

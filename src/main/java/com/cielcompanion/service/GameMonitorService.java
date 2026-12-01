@@ -14,9 +14,10 @@ import java.util.concurrent.TimeUnit;
 public final class GameMonitorService {
     private static ScheduledExecutorService scheduler;
     private static volatile Game activeGame;
-    private static long sessionStartTime;
+    private static volatile long sessionStartTime;
     private static long gameLostTimestamp;
     private static final long GRACE_PERIOD_MS = 30_000;
+    private static final long LAUNCH_COMMENTARY_WINDOW_MS = 90_000;
 
     private GameMonitorService() {}
 
@@ -78,8 +79,9 @@ public final class GameMonitorService {
 
         GameProgress.Context history = GameProgress.begin(game.displayName(), sessionStartTime);
 
-        if (!GameProgress.claimLaunchCommentary(game.displayName(), game.pid(), sessionStartTime)) {
-            System.out.println("[Game Session] Launch commentary suppressed; this process was already announced before a Ciel restart.");
+        long launchTime = sessionStartTime;
+        if (!GameProgress.mayAnnounceLaunch(game.displayName(), game.pid(), launchTime)) {
+            System.out.println("[Game Session] Launch commentary suppressed; a recent launch line was delivered.");
             return;
         }
 
@@ -90,21 +92,35 @@ public final class GameMonitorService {
                 + "Give one fresh, concise, specific, spoiler-safe sentence as Manas: Ciel. "
                 + "Refer to a grounded character, mechanic, or setting when one is provided. "
                 + "Use observed play history naturally when useful, but do not recite telemetry. "
-                + "Address Master directly and start with one bracketed emotion tag. "
+                + "Write the sentence entirely in English. Address Master directly and start with one bracketed emotion tag. "
                 + "Do not pretend to know gameplay events that were not observed.";
         AIEngine.generateSilentLogicWithModel(prompt, "You are Manas: Ciel.", null, 0.7, "Game Launch Commentary")
                 .completeOnTimeout(null, 35, TimeUnit.SECONDS)
                 .exceptionally(error -> null)
                 .thenAccept(response -> {
-                    Game current = activeGame;
-                    if (current == null || current.pid() != game.pid()
-                            || !ProcessHandle.of(game.pid()).map(ProcessHandle::isAlive).orElse(false)) return;
+                    if (!isCurrentLaunch(game, launchTime)) {
+                        System.out.println("[Game Session] Launch commentary cancelled; game is no longer in its foreground launch window.");
+                        return;
+                    }
                     GameLaunchCommentary.Selection selected = GameLaunchCommentary.selectLine(game.displayName(), response, history);
-                    GameProgress.recordComment(game.displayName(), selected.line(), System.currentTimeMillis());
-                    SpeechService.speakPreformatted(selected.line(), "game_launch", false, false);
+                    SpeechService.speakGameLaunch(selected.line(), () -> isCurrentLaunch(game, launchTime), spoken -> {
+                        if (spoken) {
+                            GameProgress.recordLaunchDelivery(game.displayName(), game.pid(), selected.line(), System.currentTimeMillis());
+                            System.out.println("[Game Session] Launch commentary delivered for pid=" + game.pid() + ".");
+                        } else {
+                            System.out.println("[Game Session] Launch commentary did not play for pid=" + game.pid() + ".");
+                        }
+                    });
                     System.out.println("[Game Session] Launch commentary queued for pid=" + game.pid()
                             + (selected.fromModel() ? " via model." : " via varied fallback: " + selected.reason() + "."));
                 });
+    }
+
+    private static boolean isCurrentLaunch(Game game, long launchTime) {
+        if (activeGame != game || sessionStartTime != launchTime
+                || System.currentTimeMillis() - launchTime > LAUNCH_COMMENTARY_WINDOW_MS) return false;
+        return game.pid() == SystemMonitor.foregroundProcessId()
+                && ProcessHandle.of(game.pid()).map(ProcessHandle::isAlive).orElse(false);
     }
 
     private static void endSession(Game game) {

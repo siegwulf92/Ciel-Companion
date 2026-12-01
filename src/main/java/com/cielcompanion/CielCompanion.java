@@ -14,7 +14,6 @@ import com.cielcompanion.service.nlu.IntentService;
 import com.cielcompanion.ui.CielGui;
 import com.cielcompanion.ui.GuiSettings;
 import com.cielcompanion.util.ProjectPaths;
-import com.cielcompanion.util.WindowlessCommand;
 
 import javax.swing.*;
 import java.io.BufferedReader;
@@ -316,8 +315,9 @@ public class CielCompanion {
         new Thread(() -> {
             try {
                 CompletableFuture.runAsync(() -> {
-                    ensureJarvisServerRunning();
-                    if (waitForInferenceEngines()) com.cielcompanion.ai.AIEngine.warmUpModels();
+                    if (ensureJarvisServerRunning() && waitForInferenceEngines()) {
+                        com.cielcompanion.ai.AIEngine.warmUpModels();
+                    }
                 });
 
                 FinanceService.initialize();
@@ -361,29 +361,12 @@ public class CielCompanion {
         }, "Ciel-Background-Initializer").start();
     }
 
-    private static void ensureJarvisServerRunning() {
+    private static boolean ensureJarvisServerRunning() {
         System.out.println("Ciel Debug: Checking for existing OpenJarvis Swarm server on port 8000...");
         
         if (isPortInUse(8000)) {
-            System.out.println("Ciel Debug: Stale OpenJarvis instance detected. Sending HTTP shutdown signal...");
-            killJarvis();
-            
-            int killWait = 0;
-            while (isPortInUse(8000) && killWait < 3) {
-                try { Thread.sleep(1000); } catch (InterruptedException e) {}
-                killWait++;
-            }
-            
-            if (isPortInUse(8000)) {
-                System.out.println("Ciel Debug: Port 8000 still locked. Executing native process termination...");
-                killProcessOnPort(8000);
-                
-                int forceWait = 0;
-                while (isPortInUse(8000) && forceWait < 3) {
-                    try { Thread.sleep(1000); } catch (InterruptedException e) {}
-                    forceWait++;
-                }
-            }
+            System.err.println("[Ciel Router Startup] Port 8000 is already occupied; the existing listener was left alone.");
+            return false;
         }
 
         System.out.println("Ciel Debug: Auto-starting local AI Swarm server...");
@@ -414,8 +397,9 @@ public class CielCompanion {
                 attempts++;
             }
             
-            if (isJarvisAlive()) {
+            if (jarvisProcess.isAlive() && isJarvisAlive()) {
                 System.out.println("Ciel Debug: OpenJarvis Swarm successfully auto-started in the background.");
+                return true;
             } else {
                 System.err.println("Ciel Error: OpenJarvis readiness failed after " + attempts
                         + " seconds; process_alive=" + jarvisProcess.isAlive()
@@ -426,6 +410,7 @@ public class CielCompanion {
             System.err.println("Ciel Error: Failed to auto-launch OpenJarvis process.");
             e.printStackTrace();
         }
+        return false;
     }
 
     private static boolean isPortInUse(int port) {
@@ -436,34 +421,12 @@ public class CielCompanion {
         }
     }
 
-    private static void killProcessOnPort(int port) {
-        try {
-            WindowlessCommand.Result netstat = WindowlessCommand.run(List.of("powershell.exe", "-NoProfile",
-                    "-NonInteractive", "-Command", "netstat -ano | findstr :" + port), 10);
-            try (BufferedReader reader = new BufferedReader(new java.io.StringReader(netstat.output()))) {
-                String line;
-                while ((line = reader.readLine()) != null) {
-                    if (line.contains("LISTENING")) {
-                        String[] parts = line.trim().split("\\s+");
-                        String pid = parts[parts.length - 1];
-                        if (!pid.equals("0")) {
-                            WindowlessCommand.run(List.of("powershell.exe", "-NoProfile", "-NonInteractive",
-                                    "-Command", "Stop-Process -Id " + pid + " -Force"), 10);
-                            System.out.println("Ciel Debug: Natively terminated ghost process (PID: " + pid + ").");
-                        }
-                    }
-                }
-            }
-        } catch (Exception e) {
-            System.err.println("Ciel Error: Native port kill failed.");
-        }
-    }
-
     public static void killJarvis() {
         killJarvisAndWait(4);
     }
 
     public static boolean killJarvisAndWait(int timeoutSeconds) {
+        if (jarvisProcess == null || !jarvisProcess.isAlive()) return true;
         if (!isJarvisAlive()) {
             System.out.println("Ciel Debug: OpenJarvis is already stopped.");
             return true;

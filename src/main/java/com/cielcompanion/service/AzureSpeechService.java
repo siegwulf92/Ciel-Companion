@@ -500,6 +500,7 @@ public class AzureSpeechService {
             }
             if (clip.getLongFramePosition() < prerollFrames)
                 throw new IllegalStateException("Speaker pre-roll did not complete before timeout");
+            if (!SpeechService.gameLaunchWindowOpen()) return false;
             // The orb must only enter SPEAKING at the same boundary that the
             // player is confirmed paused and the first real speech frame can
             // be heard.  The pre-roll stays in THINKING rather than faking a

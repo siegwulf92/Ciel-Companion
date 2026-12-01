@@ -108,6 +108,13 @@ public class SpeechService {
         return isActivelySpeaking.get();
     }
 
+    private static final ThreadLocal<java.util.function.BooleanSupplier> gameLaunchWindow = new ThreadLocal<>();
+
+    static boolean gameLaunchWindowOpen() {
+        var window = gameLaunchWindow.get();
+        return window == null || (!WindowsApiService.isSessionLocked() && window.getAsBoolean());
+    }
+
     private static boolean enqueueSpeech(boolean deferMediaPause) {
         synchronized (pauseLock) {
             boolean mediaActiveForQueue = false;
@@ -142,7 +149,7 @@ public class SpeechService {
                     }
                 }
 
-                if (isGamingActive) {
+                if (isGamingActive && gameLaunchWindow.get() == null) {
                     if (HabitTrackerService.isCurrentGamePausable()) {
                         System.out.println("Ciel Debug: Global Speech Queue active. Requesting a verified game pause.");
                     } else {
@@ -162,7 +169,8 @@ public class SpeechService {
             // though no pause transition occurred.  Previously this returned
             // false and media commentary was discarded as an unconfirmed
             // pause, which made paused YouTube videos appear silently ignored.
-            if (gamingActive && !gameWasPausedForSpeech) return false;
+            if (gamingActive && !gameWasPausedForSpeech && gameLaunchWindow.get() == null) return false;
+            if (gamingActive && gameLaunchWindow.get() != null) return gameLaunchWindowOpen();
             return !mediaActiveForQueue || mediaWasPausedForSpeech
                     || mediaPauseDeferredForSpeech || HabitTrackerService.isMediaPlaybackPaused();
         }
@@ -171,6 +179,7 @@ public class SpeechService {
     /** Called by the provider playback path at the final audio handoff. */
     public static boolean ensureMediaPausedBeforePlayback() {
         synchronized (pauseLock) {
+            if (gameLaunchWindow.get() != null) return gameLaunchWindowOpen();
             if (!mediaPauseDeferredForSpeech) return !mediaPauseFailedForSpeech;
             if (mediaWasPausedForSpeech || HabitTrackerService.isMediaPlaybackPaused()) {
                 mediaPauseDeferredForSpeech = false;
@@ -373,6 +382,11 @@ public class SpeechService {
         }, null);
     }
 
+    static void speakGameLaunch(String text, java.util.function.BooleanSupplier stillForeground,
+                                java.util.function.Consumer<Boolean> onComplete) {
+        queuePreformatted(text, "game_launch", false, false, onComplete, null, false, stillForeground);
+    }
+
     public static boolean registerPreparedPhonokana(String english, String phonokana) {
         String normalizedEnglish = normalizePreparedSpeechKey(english);
         if (normalizedEnglish.isBlank() || !isSafePhonokana(phonokana)) {
@@ -412,6 +426,14 @@ public class SpeechService {
                                           java.util.function.Consumer<Boolean> onComplete,
                                           String forcedLanguageCode,
                                           boolean allowSemanticJapanese) {
+        queuePreformatted(text, key, isRare, flushQueue, onComplete, forcedLanguageCode, allowSemanticJapanese, null);
+    }
+
+    private static void queuePreformatted(String text, String key, boolean isRare, boolean flushQueue,
+                                          java.util.function.Consumer<Boolean> onComplete,
+                                          String forcedLanguageCode,
+                                          boolean allowSemanticJapanese,
+                                          java.util.function.BooleanSupplier launchWindow) {
         try {
             if (text == null || text.isBlank()) {
                 if (onComplete != null) onComplete.accept(false);
@@ -520,11 +542,16 @@ public class SpeechService {
                 if (taskGeneration != speechGeneration.get()) {
                     System.out.println("[Speech Delivery] status=cancelled reason=generation_changed_before_start key="
                             + safeSpeechLogKey(speechKeyBase));
+                    if (onComplete != null) onComplete.accept(false);
                     return;
                 }
                 boolean hasEnqueued = false;
                 boolean completed = false;
                 try {
+                    if (launchWindow != null) {
+                        if (WindowsApiService.isSessionLocked() || !launchWindow.getAsBoolean()) return;
+                        gameLaunchWindow.set(launchWindow);
+                    }
                     String textToSpeak = finalCleanText;
 
                     boolean needsLanguageConversion = false;
@@ -590,6 +617,7 @@ public class SpeechService {
                                 + safeSpeechLogKey(speechKeyBase));
                         return;
                     }
+                    if (launchWindow != null && !ensureMediaPausedBeforePlayback()) return;
 
                     boolean audible = executeSpeechBlocking(textToSpeak, speechKey, Settings.getTtsRate(),
                             finalStyle, finalPitch, langCode, taskGeneration,
@@ -602,6 +630,7 @@ public class SpeechService {
                     // exact handoff without flooding normal success logs.
                     failure.printStackTrace(System.err);
                 } finally {
+                    if (launchWindow != null) gameLaunchWindow.remove();
                     if (hasEnqueued) {
                         dequeueSpeech();
                     }
@@ -811,7 +840,7 @@ public class SpeechService {
             }
 
             boolean azureSuccess = false;
-            if (!breezeSuccess && AzureSpeechService.isAvailable()) {
+            if (!breezeSuccess && gameLaunchWindowOpen() && AzureSpeechService.isAvailable()) {
                 azureSuccess = AzureSpeechService.speak(text, key, style, pitch, langCode);
                 if (azureSuccess) {
                     deliveryProvider = "azure";
@@ -828,7 +857,8 @@ public class SpeechService {
 
             // If both the Breeze cache and Azure are unavailable, a direct
             // Breeze request is still the last hosted-provider fallback.
-            if (!breezeSuccess && !azureSuccess && BreezeSpeechService.isAvailable() && breezeEligible
+            if (!breezeSuccess && !azureSuccess && gameLaunchWindowOpen()
+                    && BreezeSpeechService.isAvailable() && breezeEligible
                     && ReportSpeechPolicy.maySynthesize(key, Settings.isBreezeReportSynthesisEnabled())) {
                 breezeSuccess = BreezeSpeechService.speak(text, key, style, pitch, langCode);
                 if (breezeSuccess) {
@@ -838,7 +868,7 @@ public class SpeechService {
             }
 
             boolean sapiSuccess = false;
-            if (!azureSuccess && !breezeSuccess && !AzureSpeechService.isIntentionalCancellation
+            if (!azureSuccess && !breezeSuccess && gameLaunchWindowOpen() && !AzureSpeechService.isIntentionalCancellation
                     && taskGeneration == speechGeneration.get() && !Thread.currentThread().isInterrupted()) {
                 System.out.println("Ciel Debug: SAPI Speaking (Clean Fallback): \"" + text + "\"");
 

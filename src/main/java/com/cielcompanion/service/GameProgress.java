@@ -79,35 +79,33 @@ final class GameProgress {
         return context;
     }
 
-    /**
-     * Claim the one launch commentary opportunity for a still-running process.
-     * Ciel can restart while a game remains open; the PID and durable claim
-     * prevent that restart from spending TTS credits on the same launch line.
-     */
-    static synchronized boolean claimLaunchCommentary(String title, long pid, long now) {
+    /** Suppress duplicates only when playback was confirmed. */
+    static synchronized boolean mayAnnounceLaunch(String title, long pid, long now) {
         String key = launchClaimKey(title);
         JsonObject previous = MemoryService.getFact(key).flatMap(fact -> {
             try { return java.util.Optional.of(JsonParser.parseString(fact.value()).getAsJsonObject()); }
             catch (Exception ignored) { return java.util.Optional.empty(); }
         }).orElse(null);
-        if (previous != null) {
-            long claimedAt = number(previous, "claimed_at");
-            // A Ciel restart can observe the same foreground game with a new
-            // PID, and a launcher can briefly recreate the game process. Do
-            // not spend another model/TTS request on the same title during a
-            // normal play window; a fresh commentary opportunity opens after
-            // the bounded cooldown.
-            if (number(previous, "pid") == pid
-                    || (claimedAt > 0 && now - claimedAt < LAUNCH_COMMENTARY_COOLDOWN_MS)) return false;
-        }
+        return !hasRecentLaunchDelivery(previous, pid, now);
+    }
+
+    static boolean hasRecentLaunchDelivery(JsonObject previous, long pid, long now) {
+        // A launcher can recreate the process shortly after a delivered line.
+        long deliveredAt = number(previous, "delivered_at");
+        return deliveredAt > 0 && (number(previous, "pid") == pid
+                || now - deliveredAt < LAUNCH_COMMENTARY_COOLDOWN_MS);
+    }
+
+    static synchronized void recordLaunchDelivery(String title, long pid, String line, long now) {
+        String key = launchClaimKey(title);
         JsonObject claim = new JsonObject();
         claim.addProperty("title", title);
         claim.addProperty("pid", pid);
-        claim.addProperty("claimed_at", now);
-        claim.addProperty("evidence", "same foreground process; suppress duplicate launch commentary across Ciel restarts");
+        claim.addProperty("delivered_at", now);
+        claim.addProperty("evidence", "Confirmed launch commentary playback");
         MemoryService.addFact(new Fact(key, claim.toString(), now,
                 "system,game_progress", "foreground_process_observation", 1));
-        return true;
+        recordComment(title, line, now);
     }
 
     static synchronized void observe(String title, long sessionStartedAt, long now, boolean force) {
