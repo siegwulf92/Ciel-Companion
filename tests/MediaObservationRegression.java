@@ -22,6 +22,16 @@ public class MediaObservationRegression {
         }
         String next = verified.replace("PHANTOM FUND", "NEXT EPISODE");
         check(MediaObservation.field(MediaObservation.merge(verified, next, true), "EPISODE").equals("NEXT EPISODE"), "Verified next episode not accepted");
+        String pending = "SERIES: SHOW\nEPISODE: New Episode\nMEDIA_KIND: EPISODE\n"
+                + "PLAYBACK_IDENTITY_STATUS: OBSERVED\nMETADATA_STATUS: UNVERIFIED\nDESCRIPTION: DATA_DEFICIT";
+        check(!MediaObservation.hasStremioSynopsis(pending), "Pending synopsis was eligible for speech");
+        check(!MediaObservation.hasStremioSynopsis(pending.replace("UNVERIFIED", "VERIFIED")),
+                "Status alone was accepted without a synopsis");
+        check(MediaObservation.hasStremioSynopsis(pending.replace("UNVERIFIED", "VERIFIED")
+                .replace("DATA_DEFICIT", "The crew makes a difficult decision while attempting a rescue.")),
+                "Verified episode synopsis was rejected");
+        check(MediaObservation.merge(verified, pending, true).equals(pending),
+                "Prior episode synopsis leaked into the next episode");
         check(MediaObservation.field(browsing, "EPISODE").isEmpty(), "Empty episode consumed next line");
         check(!MediaObservation.verified("--- ON-SCREEN UI TEXT ---\n" + verified), "Raw UI became metadata");
         check(MediaObservation.merge(verified, "NO_CHANGE", false).equals(verified), "NO_CHANGE erased metadata");

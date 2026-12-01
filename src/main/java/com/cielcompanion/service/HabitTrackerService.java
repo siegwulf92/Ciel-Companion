@@ -59,7 +59,6 @@ public class HabitTrackerService {
     
     private static final Map<String, Integer> episodeExposureMinutes = new ConcurrentHashMap<>();
     private static final Set<String> loggedMediaToday = ConcurrentHashMap.newKeySet();
-    private static final Set<String> unverifiedMediaAcknowledgedToday = ConcurrentHashMap.newKeySet();
     /** One spoiler-safe recognition line per identified media item, even while paused. */
     private static final Set<String> mediaRecognitionAcknowledgedToday = ConcurrentHashMap.newKeySet();
     private static final Set<String> mediaCommentaryInFlight = ConcurrentHashMap.newKeySet();
@@ -495,6 +494,11 @@ public class HabitTrackerService {
                                 if (!"NO_CHANGE".equals(newDom) && newDom.length() > 50) {
                                     boolean metadataUpdate = mediaData.has("metadata_update")
                                             ? mediaData.get("metadata_update").getAsBoolean() : doDeepScrape;
+                                    if ("stremio".equalsIgnoreCase(currentPlatform) && MediaObservation.observedEpisodeChanged(cachedDomText, newDom)) {
+                                        hasAcquiredEpisodeMetadata = false;
+                                        currentEpisodeHash = "";
+                                        stremioNextDeepScrapeTime = 0;
+                                    }
                                     cachedDomText = MediaObservation.merge(cachedDomText, newDom, metadataUpdate);
                                     
                                     String oldStream = cachedStreamLink;
@@ -913,7 +917,6 @@ public class HabitTrackerService {
             summarizeAndSaveToMemory();
             dailyHabits.clear();
             loggedMediaToday.clear();
-            unverifiedMediaAcknowledgedToday.clear();
             mediaRecognitionAcknowledgedToday.clear();
             mediaPreparationInFlight.clear();
             mediaDrafts.clear();
@@ -982,7 +985,8 @@ public class HabitTrackerService {
             String mediaKind = extractFirstMatch(cachedDomText, "(?m)^MEDIA_KIND:[\\t ]*([^\\r\\n]*)");
             String filmTitle = extractFirstMatch(cachedDomText, "(?m)^MEDIA_TITLE:[\\t ]*([^\\r\\n]*)");
             String metadataStatus = extractFirstMatch(cachedDomText, "(?m)^METADATA_STATUS:[\\t ]*([^\\r\\n]*)");
-            boolean verifiedMetadata = hasUsableMediaMetadata(cachedDomText);
+            boolean verifiedMetadata = isStremioProc
+                    ? MediaObservation.hasStremioSynopsis(cachedDomText) : hasUsableMediaMetadata(cachedDomText);
             boolean invalidSeries = series == null || series.isBlank() || series.toLowerCase(Locale.ROOT).contains("unknown")
                     || series.toLowerCase(Locale.ROOT).contains("to open this link") || series.toLowerCase(Locale.ROOT).contains("choose an app");
             boolean isEpisode = verifiedMetadata && series != null && ep != null && !ep.isBlank() && !invalidSeries;
@@ -1056,7 +1060,7 @@ public class HabitTrackerService {
                 // not advance exposure or perform timed plot commentary until
                 // playback resumes, but acknowledge the verified title once so
                 // opening a video is not met with silence.
-                if (!playbackFresh && "PAUSED".equalsIgnoreCase(cachedPlaybackState)
+                if (!isStremioProc && !playbackFresh && "PAUSED".equalsIgnoreCase(cachedPlaybackState)
                         && !currentEpisodeHash.isEmpty()
                         && !mediaRecognitionAcknowledgedToday.contains(currentEpisodeHash)
                         && !mediaCommentaryInFlight.contains(currentEpisodeHash)
@@ -1082,53 +1086,6 @@ public class HabitTrackerService {
                             + ", metadata=" + hasAcquiredEpisodeMetadata + ", duration=" + cachedDurationMinutes + "m, playback=" + cachedCurrentTimeSec + "s)");
                 }
                 if (isEpisode) updateSeriesIfHigher(series, ep);
-            } else if (!verifiedMetadata && "EPISODE".equalsIgnoreCase(mediaKind == null ? "" : mediaKind.trim())
-                    && isStremioProc && series != null && !invalidSeries && ep != null && !ep.isBlank()) {
-                String episodeKey = series.trim() + "_" + ep.trim();
-                String episodeTitle = series.trim() + " - " + ep.trim();
-                int exposure = playbackFresh ? episodeExposureMinutes.merge(episodeTitle, 1, Integer::sum)
-                        : episodeExposureMinutes.getOrDefault(episodeTitle, 0);
-                if (!unverifiedMediaAcknowledgedToday.contains(episodeKey)) {
-                    System.out.println("[HabitTracker] Plot commentary deferred for '" + series.trim() + " - " + ep.trim()
-                            + "': episode synopsis remains unverified; metadata retry stays eligible.");
-                }
-                if (playbackFresh
-                        && episodeKey.equals(currentEpisodeHash)
-                        && !unverifiedMediaAcknowledgedToday.contains(episodeKey)
-                        && !loggedMediaToday.contains(episodeKey)
-                        && !mediaCommentaryInFlight.contains(episodeKey)
-                        && System.currentTimeMillis() >= mediaCommentaryRetryAfter.getOrDefault(episodeKey, 0L)
-                        && MediaObservation.commentaryTimeReached(cachedCurrentTimeSec, exposure,
-                                MediaObservation.commentaryTargetSeconds(false, cachedDurationMinutes), cachedDurationMinutes)
-                        && mediaCommentaryInFlight.add(episodeKey)) {
-                    String safeSeries = series.trim().replaceAll("[\\r\\n\\t]", " ")
-                            .replace("[", "").replace("]", "");
-                    if (safeSeries.length() > 90) safeSeries = safeSeries.substring(0, 90).trim();
-                    String[] pendingAcknowledgements = {
-                            "[Curious] Master, I recognize " + safeSeries
-                                    + ". The synopsis is still loading, so I will keep this spoiler-free for now.",
-                            "[Curious] " + safeSeries + " is on screen, Master. I have the episode identity, but not a verified synopsis yet.",
-                            "[Curious] I found " + safeSeries + ", Master. I will wait for verified details before making a deeper observation."
-                    };
-                    String line = pendingAcknowledgements[Math.floorMod(episodeKey.hashCode(), pendingAcknowledgements.length)];
-                    System.out.println("[HabitTracker] Speaking spoiler-safe series acknowledgment; synopsis verification remains pending.");
-                    try {
-                        SpeechService.speakMediaCommentary(line, spoken -> {
-                            if (spoken) {
-                                unverifiedMediaAcknowledgedToday.add(episodeKey);
-                                mediaCommentaryRetryAfter.put(episodeKey, System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(10));
-                            } else {
-                                mediaCommentaryRetryAfter.put(episodeKey, System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(3));
-                            }
-                            mediaCommentaryInFlight.remove(episodeKey);
-                        });
-                    } catch (RuntimeException error) {
-                        mediaCommentaryRetryAfter.put(episodeKey, System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(3));
-                        mediaCommentaryInFlight.remove(episodeKey);
-                        System.err.println("[HabitTracker] Could not queue spoiler-safe series acknowledgment: "
-                                + error.getClass().getSimpleName());
-                    }
-                }
             }
         } else if (activeProcess.contains("code") || activeProcess.contains("idea") || activeProcess.contains("obsidian") || activeProcess.contains("word") || activeProcess.contains("notepad")) {
             currentCategory = "Productivity";
@@ -1476,7 +1433,7 @@ public class HabitTrackerService {
 
     private static MediaDraft loadMediaDraft(String hash, String title) {
         MediaDraft cached = mediaDrafts.get(hash);
-        if (cached != null && LocalDate.now().toString().equals(cached.date())
+        if (cached != null && !containsMediaMonitoringBoilerplate(cached.english()) && LocalDate.now().toString().equals(cached.date())
                 && Objects.equals(title, cached.title())) return cached;
         Path path = mediaDraftPath(hash);
         try {
@@ -1495,7 +1452,8 @@ public class HabitTrackerService {
                     json.has("failures") ? json.get("failures").getAsInt() : 0,
                     json.has("next_attempt_at") ? json.get("next_attempt_at").getAsLong() : 0L,
                     json.has("date") ? json.get("date").getAsString() : "");
-            if (!LocalDate.now().toString().equals(draft.date()) || !Objects.equals(title, draft.title())) return null;
+            if (!LocalDate.now().toString().equals(draft.date()) || !Objects.equals(title, draft.title())
+                    || containsMediaMonitoringBoilerplate(draft.english())) return null;
             mediaDrafts.put(hash, draft);
             return draft;
         } catch (Exception error) {
@@ -1549,15 +1507,14 @@ public class HabitTrackerService {
     private static boolean containsMediaMonitoringBoilerplate(String text) {
         if (text == null) return false;
         String lower = text.toLowerCase(Locale.ROOT).replaceAll("\\s+", " ").trim();
-        return lower.contains("i will keep monitoring")
-                || lower.contains("i'll keep monitoring")
-                || lower.contains("i will continue monitoring")
-                || lower.contains("i'll continue monitoring")
+        return lower.contains("keep monitoring")
+                || lower.contains("continue monitoring")
+                || lower.contains("continuing to monitor")
+                || lower.contains("continue to monitor")
                 || lower.contains("i will be watching")
                 || lower.contains("i'll be watching")
                 || lower.contains("keep an eye on this")
-                || lower.equals("standing by")
-                || lower.startsWith("standing by, ");
+                || lower.matches(".*\\bstanding by\\b.*");
     }
 
     /** Retry media generation across scored providers when one model fails. */

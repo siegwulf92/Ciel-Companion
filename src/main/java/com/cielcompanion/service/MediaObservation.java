@@ -55,8 +55,26 @@ public final class MediaObservation {
                 && !field(dom, "SERIES").equalsIgnoreCase("Unknown");
     }
 
+    public static boolean hasStremioSynopsis(String dom) {
+        if (!verified(dom)) return false;
+        String description = field(dom, "DESCRIPTION");
+        return description.length() > 30 && !description.contains("DATA_DEFICIT")
+                && !description.equalsIgnoreCase("No synopsis available.");
+    }
+
+    public static boolean observedEpisodeChanged(String previous, String incoming) {
+        if (!"OBSERVED".equalsIgnoreCase(field(incoming, "PLAYBACK_IDENTITY_STATUS"))) return false;
+        String series = field(incoming, "SERIES");
+        String episode = field(incoming, "EPISODE");
+        String previousEpisode = field(previous, "EPISODE");
+        return !series.isBlank() && !episode.isBlank() && !previousEpisode.isBlank()
+                && (!series.equalsIgnoreCase(field(previous, "SERIES"))
+                        || !episode.equalsIgnoreCase(previousEpisode));
+    }
+
     public static String merge(String previous, String incoming, boolean metadataUpdate) {
         if (incoming == null || incoming.equals("NO_CHANGE")) return previous;
+        if (observedEpisodeChanged(previous, incoming)) return incoming;
         // Only a complete verified observation may replace a verified identity.
         boolean preserve = verified(previous) && !(metadataUpdate && verified(incoming));
         if (!preserve) return metadataUpdate ? incoming : (previous == null ? "" : previous);
