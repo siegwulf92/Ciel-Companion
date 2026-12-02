@@ -15,6 +15,9 @@ public class LocationService {
     private static String locationSource = "configured_fallback";
     private static String exitNodeState = "unknown";
     private static Double accuracyMeters;
+    private static boolean configuredLocationAvailable;
+    private static boolean locationAvailable;
+    private static boolean physicalLocationVerified;
 
     private static com.google.gson.JsonObject readCommandJson(String... command) throws Exception {
         var result = com.cielcompanion.util.WindowlessCommand.run(java.util.Arrays.asList(command), 12);
@@ -53,14 +56,20 @@ public class LocationService {
             java.nio.file.Files.createDirectories(path.getParent());
             var values = new java.util.LinkedHashMap<String, Object>();
             values.put("observed_at", java.time.Instant.now().toString());
+            values.put("mode", Settings.getLocationMode());
             values.put("source", locationSource);
             values.put("tailscale_exit_node", exitNodeState);
             values.put("accuracy_m", accuracyMeters);
-            values.put("name", getLocationName());
-            values.put("latitude", getLatitude());
-            values.put("longitude", getLongitude());
-            values.put("timezone", getTimezone());
-            values.put("physical_location_verified", false);
+            values.put("location_available", locationAvailable);
+            values.put("physical_location_verified", physicalLocationVerified);
+            // Do not place an exact position, city, or timezone in the shared
+            // bridge snapshot unless the user explicitly opts into sharing.
+            if (Settings.isLocationCoordinateSharingEnabled()) {
+                values.put("name", getLocationName());
+                values.put("latitude", getLatitude());
+                values.put("longitude", getLongitude());
+                values.put("timezone", getTimezone());
+            }
             java.nio.file.Files.writeString(path, new com.google.gson.Gson().toJson(values));
             System.out.println("Ciel Debug (LocationService): Shared weather/astronomy location snapshot published (approximate or configured fallback).");
         } catch (Exception e) {
@@ -78,6 +87,9 @@ public class LocationService {
         locationData = null;
         locationSource = "configured_fallback";
         accuracyMeters = null;
+        locationAvailable = false;
+        physicalLocationVerified = false;
+        configuredLocationAvailable = false;
         // Step 1: Load fallback data from properties to ensure there's always a valid location.
         try {
             AstronomyConfig config = AstronomyConfig.loadFromResource("/astronomy.properties");
@@ -85,6 +97,7 @@ public class LocationService {
             fallbackLongitude = config.getLocationLon();
             fallbackTimezone = config.getLocationTimezone();
             locationName = config.getString("location.us.zip", "your location");
+            configuredLocationAvailable = config.hasConfiguredLocation();
         } catch (Exception e) {
             System.err.println("Ciel Warning: Could not load configured astronomy fallback ("
                     + e.getClass().getSimpleName() + ": " + String.valueOf(e.getMessage()).substring(0, Math.min(160, String.valueOf(e.getMessage()).length()))
@@ -93,31 +106,45 @@ public class LocationService {
             fallbackLongitude = -81.7351; // Parma, OH
             fallbackTimezone = "America/New_York";
             locationName = "Parma";
+            configuredLocationAvailable = false;
         }
 
-        // Step 2: Attempt to fetch live location data from the API to get precise, current info.
+        // Step 2: Apply the explicit privacy policy.  Network/IP geolocation is
+        // never an implicit fallback: with Proton or any other VPN it would
+        // describe the VPN egress, not the user's physical location.
         try {
             exitNodeState = tailscaleExitNodeState();
-            if (!exitNodeState.equals("inactive")) {
-                if (!tryWindowsLocation()) {
-                    System.out.println("Ciel Debug (LocationService): Exit-node state active/unknown; Windows location unavailable. Using labeled configured fallback, not VPN egress location.");
+            String mode = Settings.getLocationMode();
+            if (mode.equals("none")) {
+                locationAvailable = false;
+                locationSource = "disabled";
+                locationName = "";
+                System.out.println("Ciel Debug (LocationService): Location mode is none; weather/astronomy lookups and location speech are disabled.");
+            } else if (mode.equals("physical")) {
+                locationAvailable = tryWindowsLocation();
+                physicalLocationVerified = locationAvailable;
+                if (!locationAvailable) useConfiguredFallback("Windows physical location unavailable");
+            } else if (mode.equals("network")) {
+                if (!Settings.isLocationVpnEgressAllowed()) {
+                    useConfiguredFallback("network mode is disabled until ciel.location.allowVpnEgress=true");
+                } else {
+                    String apiKey = Settings.getIpGeolocationApiKey();
+                    GeoLocationData data = (apiKey == null || apiKey.isBlank()) ? null
+                            : IpGeoLocationApi.fetchGeoLocationData(apiKey);
+                    if (data != null) {
+                        locationData = data;
+                        locationAvailable = true;
+                        locationSource = "ip_geolocation_approximate";
+                        locationName = data.city() + ", " + data.state_prov();
+                        System.out.println("Ciel Debug (LocationService): Network geolocation enabled explicitly; provider result may reflect a VPN egress.");
+                    } else useConfiguredFallback("network geolocation returned no usable data");
                 }
-                return;
-            }
-            String apiKey = Settings.getIpGeolocationApiKey();
-            if (apiKey == null || apiKey.isBlank()) {
-                System.out.println("Ciel Debug (LocationService): No IPGeolocation API key found. Using fallback location data.");
-                return; // Finally publishes the explicitly labeled fallback.
-            }
-            GeoLocationData data = IpGeoLocationApi.fetchGeoLocationData(apiKey);
-            if (data != null) {
-                locationData = data; // Overwrite fallback data with more accurate live data.
-                locationSource = "ip_geolocation_approximate";
-                locationName = data.city() + ", " + data.state_prov();
-                System.out.println("Ciel Debug (LocationService): Successfully fetched and updated location data from API.");
+            } else {
+                useConfiguredFallback("configured location mode");
             }
         } catch (Exception e) {
-            System.err.println("Ciel Error (LocationService): Failed to fetch geo-location data. Using fallback. Error: " + e.getMessage());
+            System.err.println("Ciel Error (LocationService): Location provider failed; using configured location when available. Error: " + e.getMessage());
+            useConfiguredFallback("provider failure");
         } finally {
             publishLocation();
             if (refreshScheduled && (Math.abs(previousLatitude - getLatitude()) > .02 || Math.abs(previousLongitude - getLongitude()) > .02)) {
@@ -152,6 +179,24 @@ public class LocationService {
 
     public static String getLocationName() {
         return (locationData != null && locationData.city() != null) ? (locationData.city() + ", " + locationData.state_prov()) : locationName;
+    }
+
+    private static void useConfiguredFallback(String reason) {
+        locationData = null;
+        locationAvailable = configuredLocationAvailable;
+        physicalLocationVerified = false;
+        locationSource = configuredLocationAvailable ? "configured_fallback" : "unavailable";
+        if (!configuredLocationAvailable) locationName = "";
+        System.out.println("Ciel Debug (LocationService): " + reason + ". "
+                + (configuredLocationAvailable ? "Using the explicitly configured location." : "No configured location is available."));
+    }
+
+    public static boolean isLocationAvailable() { return locationAvailable; }
+
+    /** Name safe for speech; exact area names require an explicit opt-in. */
+    public static String getDisplayLocationName() {
+        return Settings.isLocationSpeakAreaEnabled() && locationAvailable
+                ? getLocationName() : "your area";
     }
 }
 

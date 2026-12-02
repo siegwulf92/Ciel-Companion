@@ -48,6 +48,11 @@ public class AstronomyService {
     public Map<String, String> buildCategorizedReport() throws Exception {
         Map<String, String> report = new HashMap<>();
 
+        if (!com.cielcompanion.service.LocationService.isLocationAvailable()) {
+            System.out.println("Ciel Debug (AstronomyService): Location unavailable or disabled; suppressing legacy astronomy report.");
+            return report;
+        }
+
         // Fetch Open-Meteo data once per day
         fetchOpenMeteoDataForToday();
 

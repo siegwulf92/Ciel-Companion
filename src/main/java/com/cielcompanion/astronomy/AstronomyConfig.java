@@ -14,6 +14,7 @@ public class AstronomyConfig {
     private double locationLat;
     private double locationLon;
     private String locationTimezone;
+    private boolean configuredLocation;
 
     public AstronomyConfig(Properties props) {
         this.props = props;
@@ -72,15 +73,20 @@ public class AstronomyConfig {
             this.locationLat = 41.3897; // Parma, OH
             this.locationLon = -81.7351; // Parma, OH
             this.locationTimezone = "America/New_York";
+            this.configuredLocation = true;
             System.out.println("Ciel Debug (LocationResolver): Using hardcoded location for ZIP " + zip + ": Lat=" + locationLat + ", Lon=" + locationLon);
         } else if (latStr != null && !latStr.trim().isEmpty() && lonStr != null && !lonStr.trim().isEmpty()) {
             this.locationLat = Double.parseDouble(latStr.trim());
             this.locationLon = Double.parseDouble(lonStr.trim());
-            this.locationTimezone = timezone;
+            this.locationTimezone = "auto".equalsIgnoreCase(timezone)
+                    ? java.time.ZoneId.systemDefault().getId() : timezone;
+            this.configuredLocation = Double.isFinite(locationLat) && Double.isFinite(locationLon)
+                    && Math.abs(locationLat) <= 90 && Math.abs(locationLon) <= 180;
         } else {
             this.locationLat = 0.0;
             this.locationLon = 0.0;
             this.locationTimezone = "UTC";
+            this.configuredLocation = false;
         }
     }
     
@@ -111,5 +117,6 @@ public class AstronomyConfig {
     public double getLocationLat() { return locationLat; }
     public double getLocationLon() { return locationLon; }
     public String getLocationTimezone() { return locationTimezone; }
+    public boolean hasConfiguredLocation() { return configuredLocation; }
 }
 

@@ -80,6 +80,7 @@ public class WeatherService {
                                 long fetchedAtEpochSeconds) {}
 
     public static SkyConditions getCurrentSkyConditions() {
+        if (!LocationService.isLocationAvailable()) return null;
         if (cachedWeatherData == null || Instant.now().getEpochSecond() - cachedWeatherData.fetchTimeEpochSeconds >= 15 * 60) getWeatherData(false);
         if (cachedWeatherData == null || cachedWeatherData.current == null) return null;
         Current current = cachedWeatherData.current;
@@ -93,6 +94,7 @@ public class WeatherService {
 
     public static boolean isSkyLikelyClear(LocalDate date, LocalTime time) {
         if (date == null || time == null) return false;
+        if (!LocationService.isLocationAvailable()) return false;
         if (cachedWeatherData == null || Instant.now().getEpochSecond() - cachedWeatherData.fetchTimeEpochSeconds >= 15 * 60) getWeatherData(false);
         if (cachedWeatherData == null || cachedWeatherData.forecast == null || cachedWeatherData.forecast.forecastday == null) return false;
         for (ForecastDay day : cachedWeatherData.forecast.forecastday) {
@@ -114,6 +116,10 @@ public class WeatherService {
     }
 
     private static String getWeatherData(boolean isForecast) {
+        if (!LocationService.isLocationAvailable()) {
+            logWeatherFailure("location policy", null);
+            return "Weather lookup is disabled because no permitted location is available.";
+        }
         // Keep credentials out of the packaged resource. Settings resolves the
         // ACL-protected external secret or WEATHER_API_KEY environment variable.
         String apiKey = Settings.getWeatherApiKey();
@@ -184,7 +190,7 @@ public class WeatherService {
             StringBuilder alertContext = new StringBuilder();
             for (Alert alert : newAlerts) alertContext.append("- ").append(alert.event).append(": ").append(alert.desc).append("\n");
 
-            String myCity = LocationService.getLocationName();
+            String myCity = LocationService.getDisplayLocationName();
             
             // CRITICAL FIX: Stricter prompt to absolutely prevent unprompted weather reports.
             String prompt = "You are Ciel, my protective AI companion. Regional NWS alerts:\n" + alertContext.toString() +
@@ -208,9 +214,9 @@ public class WeatherService {
 
     private static String formatWeatherReport(WeatherData data) {
         Optional<DialogueLine> lineOpt = LineManager.getWeatherReportLine();
-        if (lineOpt.isEmpty()) return String.format("In %s, it is %.0f degrees and %s.", data.location.name, data.current.tempF, data.current.condition.text);
+        if (lineOpt.isEmpty()) return String.format("In %s, it is %.0f degrees and %s.", LocationService.getDisplayLocationName(), data.current.tempF, data.current.condition.text);
         
-        return lineOpt.get().text().replace("{location}", LocationService.getLocationName())
+        return lineOpt.get().text().replace("{location}", LocationService.getDisplayLocationName())
             .replace("{temperature}", EnglishNumber.convert(String.format("%.0f", data.current.tempF)))
             .replace("{condition}", katakanaConverter.toKatakana(data.current.condition.text));
     }

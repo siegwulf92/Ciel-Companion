@@ -9,6 +9,7 @@ if (!(Test-Path -LiteralPath $resolver -PathType Leaf)) {
 $jarPath = (Resolve-Path -LiteralPath $Jar).Path
 $cases = @(
     'AstronomyVisibilityRegression',
+    'LocationPrivacyRegression',
     'com.cielcompanion.service.GameLaunchDeliveryRegression',
     'com.cielcompanion.service.GameWindowClassifierRegression',
     'MediaObservationRegression',

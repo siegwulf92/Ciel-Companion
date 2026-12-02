@@ -68,6 +68,12 @@ public class AstronomyService {
 
     public static void initializeApiState() {
         System.out.println("Ciel Debug (AstronomyService): Initializing API state...");
+        if (!LocationService.isLocationAvailable()) {
+            todaysApiData = null;
+            CielState.setNeedsAstronomyApiFetch(false);
+            System.out.println("Ciel Debug (AstronomyService): Location policy provides no usable location; astronomy fetch disabled.");
+            return;
+        }
         if (!ensureConfigLoaded()) {
             CielState.setNeedsAstronomyApiFetch(false);
             return;
@@ -179,6 +185,10 @@ public class AstronomyService {
         if (!ensureConfigLoaded()) {
             return new AstronomyReport(sequentialEvents, reportAmbientLines, idleAmbientLines);
         }
+        if (!LocationService.isLocationAvailable()) {
+            System.out.println("Ciel Debug (AstronomyService): Location unavailable or disabled; suppressing location-based astronomy speech.");
+            return new AstronomyReport(sequentialEvents, reportAmbientLines, idleAmbientLines);
+        }
 
         refreshLivePositionsIfStale();
         
@@ -218,6 +228,11 @@ public class AstronomyService {
     }
 
     public static void performApiFetch() {
+        if (!LocationService.isLocationAvailable()) {
+            CielState.setNeedsAstronomyApiFetch(false);
+            System.out.println("Ciel Debug (AstronomyService): Location unavailable or disabled; skipping astronomy API fetch.");
+            return;
+        }
         if (!ensureConfigLoaded() || !CielState.needsAstronomyApiFetch()) return;
 
         CielState.incrementAstronomyFetchAttempts();

@@ -89,6 +89,14 @@ public class Settings {
     private static String IPGEOLOCATION_API_KEY;
     private static String WEATHER_API_KEY;
 
+    // Location privacy is explicit and safe by default.  The configured mode
+    // uses the user's local astronomy.properties/profile value only; it never
+    // infers a location from the network or a VPN egress address.
+    private static String LOCATION_MODE;
+    private static boolean LOCATION_SPEAK_AREA;
+    private static boolean LOCATION_SHARE_COORDINATES;
+    private static boolean LOCATION_ALLOW_VPN_EGRESS;
+
     private static boolean HOLIDAY_NOTIFICATIONS_ENABLED;
     private static boolean HOLIDAY_NOTIFY_TODAY;
     private static boolean HOLIDAY_NOTIFY_TOMORROW;
@@ -272,6 +280,16 @@ public class Settings {
                     firstNonBlank(props.getProperty("weather.apiKey", ""),
                             props.getProperty("WEATHER_API_KEY", "")));
 
+            LOCATION_MODE = props.getProperty("ciel.location.mode", "configured").trim().toLowerCase(Locale.ROOT);
+            if (!LOCATION_MODE.equals("configured") && !LOCATION_MODE.equals("physical")
+                    && !LOCATION_MODE.equals("network") && !LOCATION_MODE.equals("none")) {
+                System.err.println("Ciel Warning: Unknown ciel.location.mode; using configured mode.");
+                LOCATION_MODE = "configured";
+            }
+            LOCATION_SPEAK_AREA = Boolean.parseBoolean(props.getProperty("ciel.location.speakArea", "false"));
+            LOCATION_SHARE_COORDINATES = Boolean.parseBoolean(props.getProperty("ciel.location.shareCoordinates", "false"));
+            LOCATION_ALLOW_VPN_EGRESS = Boolean.parseBoolean(props.getProperty("ciel.location.allowVpnEgress", "false"));
+
             HOLIDAY_NOTIFICATIONS_ENABLED = Boolean.parseBoolean(
                     props.getProperty("ciel.holidays.enabled", "true"));
             HOLIDAY_NOTIFY_TODAY = Boolean.parseBoolean(
@@ -440,6 +458,10 @@ public class Settings {
     public static String getAstronomyApiApplicationSecret() { return ASTRONOMY_API_APPLICATION_SECRET; }
     public static String getIpGeolocationApiKey() { return IPGEOLOCATION_API_KEY; }
     public static String getWeatherApiKey() { return WEATHER_API_KEY; }
+    public static String getLocationMode() { return LOCATION_MODE; }
+    public static boolean isLocationSpeakAreaEnabled() { return LOCATION_SPEAK_AREA; }
+    public static boolean isLocationCoordinateSharingEnabled() { return LOCATION_SHARE_COORDINATES; }
+    public static boolean isLocationVpnEgressAllowed() { return LOCATION_ALLOW_VPN_EGRESS; }
     public static boolean areHolidayNotificationsEnabled() { return HOLIDAY_NOTIFICATIONS_ENABLED; }
     public static boolean isHolidayNotifyTodayEnabled() { return HOLIDAY_NOTIFY_TODAY; }
     public static boolean isHolidayNotifyTomorrowEnabled() { return HOLIDAY_NOTIFY_TOMORROW; }
