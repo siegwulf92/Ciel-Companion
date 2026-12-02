@@ -263,6 +263,26 @@ public class AIEngine {
         return value.replaceAll("[^A-Za-z0-9._:-]", "_");
     }
 
+    /**
+     * Preserve only the router's bounded, structured failure reason.
+     * Prompt/response bodies are deliberately excluded from Java logs.
+     */
+    private static String routerFailureReason(HttpResponse<String> response) {
+        try {
+            if (response == null || response.body() == null || response.body().isBlank()) return "";
+            JsonObject envelope = JsonParser.parseString(response.body()).getAsJsonObject();
+            if (!envelope.has("detail") || !envelope.get("detail").isJsonObject()) return "";
+            JsonObject detail = envelope.getAsJsonObject("detail");
+            if (!detail.has("reason") || !detail.get("reason").isJsonPrimitive()) return "";
+            String raw = detail.get("reason").getAsString();
+            if (raw == null || raw.isBlank()) return "";
+            String safe = safeLogValue(raw);
+            return safe.length() <= 160 ? safe : safe.substring(0, 160);
+        } catch (RuntimeException ignored) {
+            return "";
+        }
+    }
+
     public static CompletableFuture<String> generateSilentLogic(String userMessage, String systemContext) {
         String caller = StackWalker.getInstance().walk(frames -> frames.skip(1).findFirst()
                 .map(frame -> frame.getClassName().substring(frame.getClassName().lastIndexOf('.') + 1)
@@ -335,7 +355,9 @@ public class AIEngine {
         return httpClient.sendAsync(request, HttpResponse.BodyHandlers.ofString())
                 .thenApply(response -> {
                     if (response.statusCode() != 200) {
-                        throw new IllegalStateException("router-http-" + response.statusCode());
+                        String reason = routerFailureReason(response);
+                        throw new IllegalStateException("router-http-" + response.statusCode()
+                                + (reason.isBlank() ? "" : ":" + reason));
                     }
                     String rawContent = ModelManager.extractMessageContent(response.body());
                     if (rawContent != null) {
