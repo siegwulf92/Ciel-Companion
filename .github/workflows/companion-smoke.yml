@@ -17,4 +17,7 @@ jobs:
           python-version: '3.12'
       - run: mvn -B package
       - shell: pwsh
-        run: ./tests/run-companion-smoke.ps1 -Jar ./target/ciel-idle-companion-1.0-SNAPSHOT.jar
+        run: |
+          ./tests/python-discovery-regression.ps1
+          $python = Join-Path $env:pythonLocation 'python.exe'
+          ./tests/run-companion-smoke.ps1 -Jar ./target/ciel-idle-companion-1.0-SNAPSHOT.jar -Python $python

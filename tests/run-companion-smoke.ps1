@@ -1,6 +1,11 @@
 param([Parameter(Mandatory)][string]$Jar, [string]$Python)
 
 $ErrorActionPreference = 'Stop'
+$resolver = Join-Path $PSScriptRoot 'Resolve-PythonExecutable.ps1'
+if (!(Test-Path -LiteralPath $resolver -PathType Leaf)) {
+    throw "Python resolver is missing: $resolver"
+}
+. $resolver
 $jarPath = (Resolve-Path -LiteralPath $Jar).Path
 $cases = @(
     'AstronomyVisibilityRegression',
@@ -16,10 +21,17 @@ $cases = @(
 )
 $jvmOptions = @()
 if ([Environment]::OSVersion.Platform -eq 'Win32NT') {
-    if (!$Python) {
-        $Python = (Get-Command python.exe -CommandType Application -ErrorAction Stop).Source
+    $commandCandidates = @()
+    foreach ($name in @('python.exe', 'py.exe')) {
+        try {
+            $command = Get-Command $name -CommandType Application -ErrorAction Stop
+            if ($command.Source) { $commandCandidates += $command.Source }
+        } catch { }
     }
-    $pythonPath = (Resolve-Path -LiteralPath $Python).Path
+    $pythonPath = Resolve-UsablePython `
+        -ExplicitPath $Python `
+        -PythonLocation $env:pythonLocation `
+        -CommandCandidates $commandCandidates
     $jvmOptions += "-Dciel.python=$pythonPath"
     $cases += 'WindowlessProcessRegression'
 }
