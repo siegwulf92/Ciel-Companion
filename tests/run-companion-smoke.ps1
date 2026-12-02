@@ -41,7 +41,14 @@ $sources = foreach ($case in $cases) {
     (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot $file)).Path
 }
 
-$tempRoot = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath([IO.Path]::GetTempPath()))
+$tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
+# Keep this compatible with Windows PowerShell 5.1, whose .NET surface does
+# not include TrimEndingDirectorySeparator.  Do not trim a filesystem root
+# such as `C:\`; only remove a redundant trailing separator from a longer
+# path.
+if ($tempRoot.Length -gt 3 -and ($tempRoot.EndsWith('\') -or $tempRoot.EndsWith('/'))) {
+    $tempRoot = $tempRoot.Substring(0, $tempRoot.Length - 1)
+}
 $profileFixture = 'IdleAutoLockRegression'
 $sources += (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot 'LocalRouterAuthRegression.java')).Path
 $sources += (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "$profileFixture.java")).Path
