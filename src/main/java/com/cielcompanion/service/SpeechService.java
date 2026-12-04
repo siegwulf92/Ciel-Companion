@@ -100,6 +100,10 @@ public class SpeechService {
         System.out.println("Ciel Debug: SpeechService initialized.");
     }
 
+    public static boolean isInitialized() {
+        return providersInitialized;
+    }
+
     public static Optional<VoiceListener> getVoiceListener() {
         return Optional.ofNullable(voiceListener);
     }

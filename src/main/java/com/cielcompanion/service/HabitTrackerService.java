@@ -1183,7 +1183,7 @@ public class HabitTrackerService {
                         "If the time is high, be snarky or strict. If it's moderate, be caring. " +
                         "Speak STRICTLY as Manas: Ciel. Start with a bracketed emotion like [Concerned] or [Annoyed].";
         
-        AIEngine.generateSilentLogicWithModel(prompt, "You are Manas: Ciel.", CielTools.getBackgroundModel(), 0.7, "Background Emotion Polling").thenAccept(response -> {
+        AIEngine.generateSilentLogicWithModel(prompt, "You are Manas: Ciel.", CielTools.getBackgroundModel(), 0.7, "Media Fatigue Warning").thenAccept(response -> {
             if (response != null && !response.isBlank()) {
                 String katakana = AIEngine.transliterateToKatakanaSync(response);
                 SpeechService.speakPreformatted(katakana, "media_fatigue", false, false);

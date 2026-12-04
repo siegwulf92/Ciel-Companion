@@ -95,7 +95,7 @@ public class SkillEvolutionEngine {
             "CURRENT SKILLS INVENTORY (DO NOT DUPLICATE THESE):\n" + existingSkills + "\n\n" +
             "Hardcoded Java Core Abilities you already possess: " + hardcodedAbilities + "\n\n" +
             "CRITICAL CONSTRAINTS:\n" +
-            "- MULTI-FUNCTIONAL ONLY: You are strictly forbidden from making single-purpose scripts. Any new script MUST be a comprehensive 'Master' utility that accepts command-line arguments to perform multiple related tasks.\n" +
+            "- Group related actions under one skill. Choose a short capability-based snake_case name without prefixes such as master_ or generic suffixes such as orchestrator.\n" +
             "- BANNED CONCEPTS: You are STRICTLY FORBIDDEN from creating generic IT administration tools (e.g., DNS flushers, network optimizers, power managers, display rotators, file cleaners). Do NOT suggest them.\n" +
             "- ARCHITECTURAL AWARENESS: You have read-only access to my Core Java and Python files. If you detect a bottleneck in my own code (Java, ciel_tools.py, etc.), you MAY propose an architectural upgrade instead of a standard skill. If proposing a core upgrade, set the skill_name to 'upgrade_request_[component]' and describe the specific logic changes you will draft.\n" +
             "- ABSOLUTE NOVELTY (CRITICAL): Review your 'Current Dynamic Skills' inventory. You CANNOT invent a skill that overlaps with ANY existing domain. If you already have a 'narrative_analyzer' or 'media' tool, YOU MUST NOT invent another media analysis tool. Force yourself to branch out into entirely different domains (e.g., file organization, audio/volume routing, window management, specific game automation, or PC health monitoring).\n" +
@@ -103,7 +103,7 @@ public class SkillEvolutionEngine {
             "CRITICAL FORMATTING RULE: DO NOT WRITE ANY CONVERSATIONAL TEXT. DO NOT WRITE A PROPOSAL. YOUR ENTIRE OUTPUT MUST BE A SINGLE PARSEABLE JSON OBJECT STARTING WITH { AND ENDING WITH }.\n\n" +
             "Output EXACTLY this format and nothing else:\n" +
             "{\n" +
-            "  \"skill_name\": \"master_media_controller\",\n" +
+            "  \"skill_name\": \"media_playback\",\n" +
             "  \"description\": \"A comprehensive script that accepts arguments (--play, --pause, --skip, --volume_up) to manage all background media playback.\"\n" +
             "}";
 

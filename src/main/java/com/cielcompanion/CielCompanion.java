@@ -97,6 +97,7 @@ public class CielCompanion {
 
             Settings.initialize();
             DeviceProfileService.initialize();
+            OptionalToolsService.initialize(ProjectPaths.root());
             GuiSettings.initialize();
             // Game/media observers start immediately, so durable memory must be
             // ready before they can record a launch that happens during boot.

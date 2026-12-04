@@ -242,6 +242,13 @@ public class SkillCrafterService {
                 else if (lang.equals("bat")) extension = ".bat";
                 
                 String safeName = finalName.replaceAll("[^a-zA-Z0-9_]", "_").toLowerCase().replaceAll("_+$", "");
+                if (!isDraftRequest) {
+                    safeName = safeName.replaceFirst("^(?:master_+)+", "");
+                    if (safeName.isBlank() || safeName.equals("master")) {
+                        System.err.println("Ciel Error: Generated skill needs a capability name.");
+                        return false;
+                    }
+                }
                 
                 if (isDraftRequest && !safeName.startsWith("proposal_")) {
                     safeName = "proposal_" + safeName;
@@ -261,6 +268,10 @@ public class SkillCrafterService {
                            "```" + lang + "\n" + code + "\n```";
                 } else {
                     filePath = Paths.get(SKILLS_DIR, fileName);
+                    if (Files.exists(filePath)) {
+                        System.err.println("Ciel Error: Generated skill name already exists; route changes through consolidation: " + fileName);
+                        return false;
+                    }
                 }
                 
                 Path tempPath = filePath.resolveSibling(filePath.getFileName() + ".tmp");
