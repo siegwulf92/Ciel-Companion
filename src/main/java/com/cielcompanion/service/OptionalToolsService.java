@@ -245,9 +245,7 @@ public final class OptionalToolsService {
         result.addProperty("schema_version", 1);
         result.addProperty("checked_at", Instant.now().toString());
         result.add("rea", tool("REA", List.of("rea", "rea.cmd", "rea-agents", "rea-agents.cmd"), reaInstallRoots()));
-        result.add("craft_anything", tool("Craft Anything / ArtCraft",
-                List.of("craft-anything-cli", "craft-anything-cli.exe", "craft-anything", "artcraft"),
-                craftInstallRoots()));
+        result.add("craft_anything", craftTool());
         result.addProperty("policy", "quiet_startup; owner_on_demand; public_consent; peer_preferred");
         return result;
     }
@@ -266,6 +264,16 @@ public final class OptionalToolsService {
         return result;
     }
 
+    private static JsonObject craftTool() {
+        JsonObject result = tool("Craft Anything / ArtCraft",
+                List.of("craft-anything-cli", "craft-anything-cli.exe", "craft-anything", "artcraft"),
+                craftInstallRoots());
+        String launcher = craftLauncherPath();
+        result.addProperty("launcher_available", !launcher.isBlank());
+        result.addProperty("launcher_path", launcher);
+        return result;
+    }
+
     private static String findCommand(List<String> names) {
         String path = System.getenv().getOrDefault("PATH", "");
         for (String folder : path.split(java.util.regex.Pattern.quote(System.getProperty("path.separator")))) {
@@ -281,28 +289,26 @@ public final class OptionalToolsService {
     private static List<Path> craftInstallRoots() {
         String local = System.getenv().getOrDefault("LOCALAPPDATA", "");
         String program = System.getenv().getOrDefault("ProgramFiles", "");
-        String userProfile = System.getenv().getOrDefault("USERPROFILE", "");
         List<Path> roots = new ArrayList<>();
         if (!local.isBlank()) {
             roots.add(Paths.get(local, "Programs", "Craft Anything"));
             roots.add(Paths.get(local, "Craft Anything"));
             roots.add(Paths.get(local, "Programs", "ArtCraft"));
             roots.add(Paths.get(local, "ArtCraft"));
-            roots.add(Paths.get(local, "Programs", "ArtCraft Launcher", "artcraft-launcher.exe"));
-            roots.add(Paths.get(local, "ArtCraft Launcher", "artcraft-launcher.exe"));
         }
         if (!program.isBlank()) {
             roots.add(Paths.get(program, "Craft Anything"));
             roots.add(Paths.get(program, "ArtCraft"));
         }
-        if (!userProfile.isBlank()) {
-            // The official desktop launcher is the safe install/update entry
-            // point for the Craft/ArtCraft app suite; do not guess at a
-            // package URL or run a third-party installer.
-            roots.add(Paths.get(userProfile, "AppData", "Local", "Programs",
-                    "ArtCraft Launcher", "artcraft-launcher.exe"));
-        }
         return roots;
+    }
+
+    private static String craftLauncherPath() {
+        String userProfile = System.getenv().getOrDefault("USERPROFILE", "");
+        if (userProfile.isBlank()) return "";
+        Path launcher = Paths.get(userProfile, "AppData", "Local", "Programs",
+                "ArtCraft Launcher", "artcraft-launcher.exe");
+        return Files.isRegularFile(launcher) ? launcher.toString() : "";
     }
 
     private static List<Path> reaInstallRoots() {
@@ -327,7 +333,12 @@ public final class OptionalToolsService {
             missing.append("- **REA**: install from the official `morluto/rea` source; review the plan before running `npx rea-agents setup`.\n");
         }
         if (!status.getAsJsonObject("craft_anything").get("available").getAsBoolean()) {
-            missing.append("- **Craft Anything / ArtCraft**: install an official signed release; do not run an unreviewed dependency installer.\n");
+            JsonObject craft = status.getAsJsonObject("craft_anything");
+            if (craft.has("launcher_available") && craft.get("launcher_available").getAsBoolean()) {
+                missing.append("- **Craft Anything / ArtCraft**: the official ArtCraft Launcher is present, but the requested app is not installed; choose the app in that launcher before retrying.\n");
+            } else {
+                missing.append("- **Craft Anything / ArtCraft**: install an official signed release; do not run an unreviewed dependency installer.\n");
+            }
         }
         Files.writeString(request, "# Optional tool setup request\n\n"
                 + "Ciel found an optional tool missing while handling a task. Startup discovery remains silent.\n\n"
