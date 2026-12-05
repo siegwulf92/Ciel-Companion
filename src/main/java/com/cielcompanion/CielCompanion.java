@@ -125,6 +125,7 @@ public class CielCompanion {
                 try {
                     com.cielcompanion.service.CodexAgentService.initialize();
                     VaultService.initialize();
+                    ApcUpsService.start(ProjectPaths.root());
                     AppProfilerService.initialize();
                     PhoneticsService.initialize();
                     
@@ -212,6 +213,7 @@ public class CielCompanion {
             
             if (voiceListener != null) voiceListener.close();
             if (scheduler != null) scheduler.shutdown();
+            ApcUpsService.stop();
             SpeechService.cleanup();
             
             System.out.println("Ciel Debug: Initiating graceful Swarm shutdown (VRAM Purge)...");
@@ -300,6 +302,7 @@ public class CielCompanion {
     private static void startMainLoop(EmotionManager emotionManager) {
         Runnable mainTask = () -> {
             try {
+                if (ApcUpsService.isQuiesced()) return;
                 CielController.checkAndSpeak();
                 emotionManager.update();
             } catch (Exception e) { e.printStackTrace(); }
@@ -463,6 +466,24 @@ public class CielCompanion {
             boolean stopped = !isJarvisAlive();
             System.out.println("Ciel " + (stopped ? "Debug" : "Warning") + ": OpenJarvis shutdown request ended with " + e.getMessage());
             return stopped;
+        }
+    }
+
+    /** Request a hidden Windows shutdown for a confirmed power-failover guard. */
+    public static boolean forcePowerShutdown() {
+        try {
+            List<String> command = ProjectPaths.windowlessCommand(
+                    List.of("shutdown.exe", "/s", "/f", "/t", "0"));
+            Process process = new ProcessBuilder(command).start();
+            System.err.println("Ciel UPS: forced Windows shutdown requested after grace period.");
+            if (process.waitFor(3, TimeUnit.SECONDS) && process.exitValue() != 0) {
+                System.err.println("Ciel UPS Error: shutdown.exe exited with code " + process.exitValue());
+                return false;
+            }
+            return true;
+        } catch (Exception e) {
+            System.err.println("Ciel UPS Error: could not request forced Windows shutdown: " + e.getMessage());
+            return false;
         }
     }
 

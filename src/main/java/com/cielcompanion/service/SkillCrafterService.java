@@ -9,6 +9,7 @@ import com.cielcompanion.util.ProjectPaths;
 import com.cielcompanion.ai.SkillManager;
 import com.cielcompanion.memory.stwm.ShortTermMemoryService;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 
 import java.io.File;
 import java.io.IOException;
@@ -208,6 +209,11 @@ public class SkillCrafterService {
             if (nameMatcher.find()) {
                 finalName = nameMatcher.group(1).trim();
             }
+            Pattern capabilityPattern = Pattern.compile("CAPABILITY_ID:\\s*(.+?)(?:\\n|\\r|$)", Pattern.CASE_INSENSITIVE);
+            Matcher capabilityMatcher = capabilityPattern.matcher(swarmOutput);
+            String capabilityId = capabilityMatcher.find()
+                    ? normalizeCapabilityId(capabilityMatcher.group(1))
+                    : normalizeCapabilityId(finalName);
 
             Pattern pattern = Pattern.compile("```(?:bat|batch|python|py|cmd|powershell|ps1|markdown|md|java)?\\s*(.*?)\\s*```", Pattern.DOTALL | Pattern.CASE_INSENSITIVE);
             Matcher matcher = pattern.matcher(swarmOutput);
@@ -268,6 +274,12 @@ public class SkillCrafterService {
                            "```" + lang + "\n" + code + "\n```";
                 } else {
                     filePath = Paths.get(SKILLS_DIR, fileName);
+                    String existingCapability = findExistingCapability(capabilityId, filePath);
+                    if (existingCapability != null) {
+                        System.err.println("Ciel Error: Capability already exists; route changes through consolidation: "
+                                + capabilityId + " -> " + existingCapability);
+                        return false;
+                    }
                     if (Files.exists(filePath)) {
                         System.err.println("Ciel Error: Generated skill name already exists; route changes through consolidation: " + fileName);
                         return false;
@@ -309,6 +321,7 @@ public class SkillCrafterService {
                 JsonObject meta = new JsonObject();
                 meta.addProperty("skill_name", safeName);
                 meta.addProperty("file_name", fileName);
+                meta.addProperty("capability_id", capabilityId);
                 meta.addProperty("description", originalTask);
                 meta.addProperty("language", lang);
                 meta.addProperty("created_at", System.currentTimeMillis());
@@ -339,6 +352,34 @@ public class SkillCrafterService {
             e.printStackTrace();
             return false;
         }
+    }
+
+    private static String normalizeCapabilityId(String value) {
+        String normalized = value == null ? "" : value.trim().toLowerCase(java.util.Locale.ROOT);
+        normalized = normalized.replaceAll("[^a-z0-9]+", "_")
+                .replaceAll("^_+|_+$", "")
+                .replaceFirst("^(master|skill|upgrade_request|proposal)_+", "")
+                .replaceFirst("^auto_fix_\\d+_?", "");
+        return normalized.isBlank() ? "unnamed_capability" : normalized;
+    }
+
+    private static String findExistingCapability(String capabilityId, Path pendingPath) {
+        try {
+            Path directory = pendingPath.getParent();
+            if (!Files.isDirectory(directory)) return null;
+            try (var entries = Files.list(directory)) {
+                for (Path metadata : (Iterable<Path>) entries
+                        .filter(path -> path.getFileName().toString().toLowerCase(java.util.Locale.ROOT).endsWith(".json"))::iterator) {
+                    try {
+                        JsonObject value = JsonParser.parseString(Files.readString(metadata, StandardCharsets.UTF_8)).getAsJsonObject();
+                        String existing = value.has("capability_id") ? value.get("capability_id").getAsString()
+                                : value.has("skill_name") ? value.get("skill_name").getAsString() : "";
+                        if (normalizeCapabilityId(existing).equals(capabilityId)) return metadata.getFileName().toString();
+                    } catch (Exception ignored) { }
+                }
+            }
+        } catch (IOException ignored) { }
+        return null;
     }
     
     private static String purgeArgparse(String code) {

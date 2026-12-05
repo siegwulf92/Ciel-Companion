@@ -7,7 +7,9 @@ public class DeviceProfileRegression {
         if (!DeviceProfileService.classifySystemType(0).equals("unknown")) throw new AssertionError("Missing telemetry must be unknown");
         DeviceProfileService.refresh();
         var profile = DeviceProfileService.getSnapshot();
-        if (!profile.has("device_id") || !profile.has("power") || profile.get("total_ram_bytes").getAsLong() <= 0) {
+        if (!profile.has("device_id") || !profile.has("power") || !profile.has("ups")
+                || !profile.getAsJsonObject("ups").has("status")
+                || profile.get("total_ram_bytes").getAsLong() <= 0) {
             throw new AssertionError("Hardware profile not collected: " + profile);
         }
         if (!DeviceProfileService.context().contains(profile.get("hostname").getAsString())) throw new AssertionError("Missing identity in AI context");

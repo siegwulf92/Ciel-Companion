@@ -141,6 +141,30 @@ public class Settings {
     private static String LLM_ONLINE_FALLBACK_KEY;
     private static boolean AI_OBSERVER_ENABLED;
 
+    // APC PowerChute monitoring is local-only. Credentials are never read
+    // from a paired release; the observer fails closed when PowerChute is
+    // absent or its files are stale.
+    private static boolean UPS_ENABLED;
+    private static String UPS_HOST;
+    private static int UPS_PORT;
+    private static String UPS_STATUS_URL;
+    private static String UPS_LOG_PATH;
+    private static String UPS_DATA_LOG_PATH;
+    private static int UPS_POLL_INTERVAL_SECONDS;
+    private static int UPS_CONFIRMATION_SAMPLES;
+    private static int UPS_SHUTDOWN_DELAY_SECONDS;
+    private static int UPS_STATUS_FRESH_SECONDS;
+    private static int UPS_FORCE_SHUTDOWN_BATTERY_PERCENT;
+    private static int UPS_FORCE_SHUTDOWN_REMAINING_SECONDS;
+    private static boolean UPS_FORCE_SHUTDOWN_ENABLED;
+    private static boolean UPS_RESTORE_ON_POWER;
+    private static String UPS_BATTERY_REFERENCE_DATE;
+    private static int UPS_BATTERY_REMINDER_YEARS;
+    private static boolean UPS_BATTERY_REMINDER_ENABLED;
+    private static int DEVICE_BATTERY_FORCE_SHUTDOWN_PERCENT;
+    private static int DEVICE_BATTERY_FORCE_SHUTDOWN_REMAINING_SECONDS;
+    private static boolean DEVICE_BATTERY_FORCE_SHUTDOWN_ENABLED;
+
     // Product capability policy is non-secret and may be overridden per
     // installation. Owner defaults preserve the full local capability set.
     private static String PRODUCT_TIER;
@@ -347,6 +371,29 @@ public class Settings {
             LLM_ONLINE_FALLBACK_KEY = props.getProperty("ciel.ai.fallbackKey", "");
             AI_OBSERVER_ENABLED = Boolean.parseBoolean(props.getProperty("ciel.ai.observerEnabled", "true"));
 
+            UPS_ENABLED = Boolean.parseBoolean(props.getProperty("ciel.ups.enabled", "true"));
+            UPS_HOST = props.getProperty("ciel.ups.host", "127.0.0.1").trim();
+            UPS_PORT = (int) parseLong(props.getProperty("ciel.ups.port", "6547"), 6547L, 1L, 65535L);
+            UPS_STATUS_URL = props.getProperty("ciel.ups.statusUrl", "https://127.0.0.1:6547/REST/status").trim();
+            UPS_LOG_PATH = props.getProperty("ciel.ups.logPath", "C:\\Program Files\\APC\\PowerChute Serial Shutdown\\agent\\log\\pcss.log").trim();
+            UPS_DATA_LOG_PATH = props.getProperty("ciel.ups.dataLogPath", "C:\\Program Files\\APC\\PowerChute Serial Shutdown\\agent\\DataLog").trim();
+            UPS_POLL_INTERVAL_SECONDS = (int) parseLong(props.getProperty("ciel.ups.pollIntervalSeconds", "15"), 15L, 5L, 300L);
+            UPS_CONFIRMATION_SAMPLES = (int) parseLong(props.getProperty("ciel.ups.confirmationSamples", "2"), 2L, 1L, 10L);
+            // The guardrail is intentionally bounded to the requested
+            // 120-180 second window; user settings cannot weaken it.
+            UPS_SHUTDOWN_DELAY_SECONDS = (int) parseLong(props.getProperty("ciel.ups.shutdownDelaySeconds", "180"), 180L, 120L, 180L);
+            UPS_STATUS_FRESH_SECONDS = (int) parseLong(props.getProperty("ciel.ups.statusFreshSeconds", "120"), 120L, 15L, 3600L);
+            UPS_FORCE_SHUTDOWN_BATTERY_PERCENT = (int) parseLong(props.getProperty("ciel.ups.forceShutdown.batteryPercent", "50"), 50L, 1L, 100L);
+            UPS_FORCE_SHUTDOWN_REMAINING_SECONDS = (int) parseLong(props.getProperty("ciel.ups.forceShutdown.remainingSeconds", "60"), 60L, 15L, 3600L);
+            UPS_FORCE_SHUTDOWN_ENABLED = Boolean.parseBoolean(props.getProperty("ciel.ups.forceShutdown.enabled", "true"));
+            UPS_RESTORE_ON_POWER = Boolean.parseBoolean(props.getProperty("ciel.ups.restoreOnPower", "true"));
+            UPS_BATTERY_REFERENCE_DATE = props.getProperty("ciel.ups.battery.referenceDate", "").trim();
+            UPS_BATTERY_REMINDER_YEARS = (int) parseLong(props.getProperty("ciel.ups.battery.reminderYears", "4"), 4L, 3L, 5L);
+            UPS_BATTERY_REMINDER_ENABLED = Boolean.parseBoolean(props.getProperty("ciel.ups.battery.reminderEnabled", "true"));
+            DEVICE_BATTERY_FORCE_SHUTDOWN_PERCENT = (int) parseLong(props.getProperty("ciel.deviceBattery.forceShutdown.percent", "3"), 3L, 1L, 10L);
+            DEVICE_BATTERY_FORCE_SHUTDOWN_REMAINING_SECONDS = (int) parseLong(props.getProperty("ciel.deviceBattery.forceShutdown.remainingSeconds", "60"), 60L, 15L, 3600L);
+            DEVICE_BATTERY_FORCE_SHUTDOWN_ENABLED = Boolean.parseBoolean(props.getProperty("ciel.deviceBattery.forceShutdown.enabled", "true"));
+
             PRODUCT_TIER = props.getProperty("ciel.product.tier", "owner").trim().toLowerCase(Locale.ROOT);
             PRODUCT_CAPABILITIES = props.getProperty("ciel.product.capabilities", "*").trim();
             PRODUCT_DENIED_CAPABILITIES = props.getProperty("ciel.product.deniedCapabilities", "").trim();
@@ -500,6 +547,26 @@ public class Settings {
     public static String getLlmOnlineFallbackUrl() { return LLM_ONLINE_FALLBACK_URL; }
     public static String getLlmOnlineFallbackKey() { return LLM_ONLINE_FALLBACK_KEY; }
     public static boolean isAiObserverEnabled() { return AI_OBSERVER_ENABLED; }
+    public static boolean isUpsEnabled() { return UPS_ENABLED; }
+    public static String getUpsHost() { return UPS_HOST; }
+    public static int getUpsPort() { return UPS_PORT; }
+    public static String getUpsStatusUrl() { return UPS_STATUS_URL; }
+    public static String getUpsLogPath() { return UPS_LOG_PATH; }
+    public static String getUpsDataLogPath() { return UPS_DATA_LOG_PATH; }
+    public static int getUpsPollIntervalSeconds() { return UPS_POLL_INTERVAL_SECONDS; }
+    public static int getUpsConfirmationSamples() { return UPS_CONFIRMATION_SAMPLES; }
+    public static int getUpsShutdownDelaySeconds() { return UPS_SHUTDOWN_DELAY_SECONDS; }
+    public static int getUpsStatusFreshSeconds() { return UPS_STATUS_FRESH_SECONDS; }
+    public static int getUpsForceShutdownBatteryPercent() { return UPS_FORCE_SHUTDOWN_BATTERY_PERCENT; }
+    public static int getUpsForceShutdownRemainingSeconds() { return UPS_FORCE_SHUTDOWN_REMAINING_SECONDS; }
+    public static boolean isUpsForceShutdownEnabled() { return UPS_FORCE_SHUTDOWN_ENABLED; }
+    public static boolean isUpsRestoreOnPowerEnabled() { return UPS_RESTORE_ON_POWER; }
+    public static String getUpsBatteryReferenceDate() { return UPS_BATTERY_REFERENCE_DATE; }
+    public static int getUpsBatteryReminderYears() { return UPS_BATTERY_REMINDER_YEARS; }
+    public static boolean isUpsBatteryReminderEnabled() { return UPS_BATTERY_REMINDER_ENABLED; }
+    public static int getDeviceBatteryForceShutdownPercent() { return DEVICE_BATTERY_FORCE_SHUTDOWN_PERCENT; }
+    public static int getDeviceBatteryForceShutdownRemainingSeconds() { return DEVICE_BATTERY_FORCE_SHUTDOWN_REMAINING_SECONDS; }
+    public static boolean isDeviceBatteryForceShutdownEnabled() { return DEVICE_BATTERY_FORCE_SHUTDOWN_ENABLED; }
     public static String getProductTier() { return PRODUCT_TIER; }
     public static String getProductCapabilities() { return PRODUCT_CAPABILITIES; }
     public static String getProductDeniedCapabilities() { return PRODUCT_DENIED_CAPABILITIES; }

@@ -18,7 +18,8 @@ $cases = @(
     'SpeechPulseRegression',
     'SystemGuardianProcessRegression',
     'SystemPressureRegression',
-    'ViewingProgressRegression'
+    'ViewingProgressRegression',
+    'DeviceProfileRegression'
 )
 $jvmOptions = @()
 if ([Environment]::OSVersion.Platform -eq 'Win32NT') {

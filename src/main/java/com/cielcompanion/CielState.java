@@ -47,6 +47,9 @@ public class CielState {
     // NEW: System Update State
     private static boolean systemUpdateInProgress = false;
     private static long offlineDurationSeconds = -1;
+    // UPS failover quiesces Ciel without claiming that Windows has already
+    // shut down. Utility restoration can therefore cancel the pending action.
+    private static volatile boolean powerFailoverPending = false;
 
     public static void initialize(boolean warmBoot) {
         initialize(warmBoot, false);
@@ -93,6 +96,7 @@ public class CielState {
     public static boolean isDiaryWrittenThisSession() { return diaryWrittenThisSession; }
     public static boolean isSystemUpdateInProgress() { return systemUpdateInProgress; }
     public static long getOfflineDurationSeconds() { return offlineDurationSeconds; }
+    public static boolean isPowerFailoverPending() { return powerFailoverPending; }
 
     // --- Setters ---
     public static void setNextSpeakAt(long timestamp) { nextSpeakAt = timestamp; }
@@ -118,6 +122,7 @@ public class CielState {
     public static void setPatience(double p) { patience = Math.max(0, Math.min(1.0, p)); }
     public static void setDiaryWrittenThisSession(boolean written) { diaryWrittenThisSession = written; }
     public static void setSystemUpdateInProgress(boolean systemUpdateInProgress) { CielState.systemUpdateInProgress = systemUpdateInProgress; }
+    public static void setPowerFailoverPending(boolean pending) { powerFailoverPending = pending; }
     
     public static void resetShutdownState() { 
         diaryWrittenThisSession = false; 

@@ -1,5 +1,6 @@
 package com.cielcompanion.service;
 
+import com.cielcompanion.CielCompanion;
 import com.cielcompanion.util.ProjectPaths;
 import com.google.gson.*;
 import com.sun.jna.platform.win32.COM.WbemcliUtil.WmiQuery;
@@ -26,6 +27,8 @@ public final class DeviceProfileService {
     private static long inventoryAt;
     private static long[] cpuTicks;
     private static ScheduledExecutorService scheduler;
+    private static int lowBatterySamples;
+    private static boolean deviceBatteryShutdownRequested;
     private enum ComputerType { PCSYSTEMTYPE }
     private interface PowerApi extends com.sun.jna.win32.StdCallLibrary {
         PowerApi INSTANCE = com.sun.jna.Native.load("kernel32", PowerApi.class, com.sun.jna.win32.W32APIOptions.DEFAULT_OPTIONS);
@@ -94,8 +97,11 @@ public final class DeviceProfileService {
                     if (percent <= 100 || !present) power.addProperty("low_battery", onBattery && percent <= 20);
                     power.addProperty("prefer_lightweight_work", onBattery);
                 }
+                evaluateDeviceBatteryGuard(known, present, onBattery, percent,
+                        status.batteryLifeTime);
             } catch (RuntimeException | LinkageError e) { power.addProperty("status", "unavailable"); }
             result.add("power", power);
+            result.add("ups", collectUpsCapability());
             JsonObject endpoints = new JsonObject();
             for (var entry : java.util.Map.of("python_swarm", 8000, "ollama", 11434, "lm_studio", 1234).entrySet()) {
                 try (Socket socket = new Socket()) {
@@ -131,6 +137,80 @@ public final class DeviceProfileService {
         } catch (Exception | LinkageError e) {
             System.err.println("Ciel Device Profile: refresh unavailable (" + e.getClass().getSimpleName() + ").");
         }
+    }
+
+    /** Read-only UPS capability probe; telemetry absence never triggers shutdown. */
+    private static JsonObject collectUpsCapability() {
+        JsonObject ups = new JsonObject();
+        boolean enabled = false;
+        try { enabled = Settings.isUpsEnabled(); } catch (RuntimeException ignored) { }
+        ups.addProperty("monitoring_enabled", enabled);
+        if (!enabled) {
+            ups.addProperty("status", "disabled_by_profile");
+            return ups;
+        }
+        boolean endpoint = false;
+        boolean log = false;
+        try {
+            try (Socket socket = new Socket()) {
+                socket.connect(new InetSocketAddress(Settings.getUpsHost(), Settings.getUpsPort()), 150);
+                endpoint = true;
+            }
+        } catch (Exception ignored) { }
+        try { log = Files.isRegularFile(Path.of(Settings.getUpsLogPath())); }
+        catch (RuntimeException ignored) { }
+        ups.addProperty("endpoint_reachable", endpoint);
+        ups.addProperty("telemetry_file_present", log);
+        ups.addProperty("status", endpoint || log ? "available" : "not_available");
+        ups.addProperty("note", endpoint || log
+                ? "Presence detected; failover service still validates fresh telemetry."
+                : "No supported UPS endpoint or telemetry file detected on this device.");
+        return ups;
+    }
+
+    /**
+     * Laptop-only emergency guard. APC UPS handling remains in ApcUpsService;
+     * this path uses Windows' own battery telemetry and never treats unknown
+     * or AC-connected state as a reason to shut down.
+     */
+    private static synchronized void evaluateDeviceBatteryGuard(boolean known, boolean present,
+                                                                 boolean onBattery, int percent,
+                                                                 int remainingSeconds) {
+        if (!known || !present || !onBattery) {
+            lowBatterySamples = 0;
+            deviceBatteryShutdownRequested = false;
+            return;
+        }
+        boolean lowPercent = percent >= 0 && percent <= Settings.getDeviceBatteryForceShutdownPercent();
+        boolean lowRuntime = remainingSeconds >= 0
+                && remainingSeconds <= Settings.getDeviceBatteryForceShutdownRemainingSeconds();
+        if (!lowPercent && !lowRuntime) {
+            lowBatterySamples = 0;
+            return;
+        }
+        lowBatterySamples++;
+        if (lowBatterySamples < 2 || deviceBatteryShutdownRequested
+                || !Settings.isDeviceBatteryForceShutdownEnabled()) return;
+        deviceBatteryShutdownRequested = true;
+        appendDevicePowerLog("laptop_battery_guard_triggered percent=" + percent
+                + " remaining_seconds=" + remainingSeconds
+                + " percent_threshold=" + Settings.getDeviceBatteryForceShutdownPercent()
+                + " remaining_threshold=" + Settings.getDeviceBatteryForceShutdownRemainingSeconds());
+        if (!CielCompanion.forcePowerShutdown()) {
+            deviceBatteryShutdownRequested = false;
+            appendDevicePowerLog("laptop_battery_shutdown_launch_failed");
+        } else {
+            appendDevicePowerLog("laptop_battery_shutdown_requested");
+        }
+    }
+
+    private static void appendDevicePowerLog(String line) {
+        try {
+            Path log = ProjectPaths.root().resolve("Ciel/logs/device-power.log");
+            Files.createDirectories(log.getParent());
+            Files.writeString(log, Instant.now() + " " + line + System.lineSeparator(),
+                    StandardCharsets.UTF_8, StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+        } catch (Exception ignored) {}
     }
 
     private static JsonObject collectInventory() throws Exception {
