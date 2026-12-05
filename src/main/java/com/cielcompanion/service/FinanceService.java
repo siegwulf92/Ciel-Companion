@@ -97,6 +97,13 @@ public class FinanceService {
             var state = scheduleState();
             String key = job.name() + ".";
             long success = Long.parseLong(state.getProperty(key + "success", "0"));
+            long attempt = Long.parseLong(state.getProperty(key + "attempt", "0"));
+            // A report may be written as an evidence-bounded fallback while
+            // its strategic model retry remains incomplete. In that case,
+            // the last successful timestamp intentionally stays old; use the
+            // most recent attempt as the freshness baseline so the same
+            // portfolio file is not treated as a new import on every tick.
+            long freshnessBaseline = Math.max(success, attempt);
             // A holdings import can land after the last briefing (for example,
             // when the user refreshes the CSV after work).  Treat that as a
             // new obligation on a market day so the next active tick uses the
@@ -104,7 +111,7 @@ public class FinanceService {
             if (job == FinanceSchedulePolicy.Job.DAILY_BRIEFING && success > 0) {
                 Path portfolio = Paths.get(System.getProperty("user.dir"), "Ciel", "finance", "portfolio.csv");
                 try {
-                    if (Files.exists(portfolio) && Files.getLastModifiedTime(portfolio).toMillis() > success) {
+                    if (Files.exists(portfolio) && Files.getLastModifiedTime(portfolio).toMillis() > freshnessBaseline) {
                         System.out.println("[Finance Schedule] portfolio.csv changed after the last briefing; scheduling a refreshed market-day run.");
                         success = 0;
                     }
@@ -115,7 +122,7 @@ public class FinanceService {
             }
             if (job == FinanceSchedulePolicy.Job.CLOSED_MARKET_PLAN) {
                 Path profile = Paths.get(System.getProperty("user.dir"), "Ciel", "finance", "investor_profile.json");
-                if (Files.exists(profile) && Files.getLastModifiedTime(profile).toMillis() > success) success = 0;
+                if (Files.exists(profile) && Files.getLastModifiedTime(profile).toMillis() > freshnessBaseline) success = 0;
             }
             boolean holiday = FinanceSchedulePolicy.isFullDayHoliday(now.toLocalDate());
             if (holiday && FinanceSchedulePolicy.holidayCatchupDue(now,
