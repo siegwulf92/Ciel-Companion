@@ -159,13 +159,24 @@ public final class DeviceProfileService {
         } catch (Exception ignored) { }
         try { log = Files.isRegularFile(Path.of(Settings.getUpsLogPath())); }
         catch (RuntimeException ignored) { }
+        addUpsAvailability(ups, endpoint, log);
+        return ups;
+    }
+
+    /**
+     * Keep the capability contract deterministic and testable without a live
+     * UPS.  Endpoint and telemetry-file presence are independent observations:
+     * either one can establish that a configured UPS is available, while an
+     * unavailable endpoint never becomes a shutdown instruction.
+     */
+    public static void addUpsAvailability(JsonObject ups, boolean endpoint, boolean log) {
         ups.addProperty("endpoint_reachable", endpoint);
         ups.addProperty("telemetry_file_present", log);
-        ups.addProperty("status", endpoint || log ? "available" : "not_available");
-        ups.addProperty("note", endpoint || log
+        boolean available = endpoint || log;
+        ups.addProperty("status", available ? "available" : "not_available");
+        ups.addProperty("note", available
                 ? "Presence detected; failover service still validates fresh telemetry."
                 : "No supported UPS endpoint or telemetry file detected on this device.");
-        return ups;
     }
 
     /**
