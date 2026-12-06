@@ -34,6 +34,8 @@ import java.nio.channels.OverlappingFileLockException;
 import java.nio.file.StandardOpenOption;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -57,6 +59,7 @@ public class CielCompanion {
     private static final String SEARCH_TRIGGER_PASSPHRASE = localTriggerKey("search");
     private static final Path SHUTDOWN_FLAG_PATH = Paths.get(System.getenv("LOCALAPPDATA") + File.separator + "CielCompanion", "clean_shutdown.flag");
     private static Process jarvisProcess;
+    private static final AtomicBoolean jarvisRecoveryInFlight = new AtomicBoolean();
 
     public static void main(String[] args) {
         System.setProperty("jdk.http.auth.tunneling.disabledSchemes", "");
@@ -430,6 +433,63 @@ public class CielCompanion {
 
     public static void killJarvis() {
         killJarvisAndWait(4);
+    }
+
+    /**
+     * Recreate the child router after a guarded UPS quiesce.  The UPS monitor
+     * intentionally stops OpenJarvis while utility power is lost, but the JVM
+     * remains alive so it can observe restoration.  Without this explicit
+     * recovery the companion continues polling media with a permanently closed
+     * router and all context-dependent speech is deferred indefinitely.
+     */
+    public static void restartJarvisAfterPowerRestore() {
+        restartJarvisAfterPowerRestore(() -> true);
+    }
+
+    public static void restartJarvisAfterPowerRestore(BooleanSupplier stillValid) {
+        if (isJarvisAlive()) {
+            System.out.println("Ciel Debug: OpenJarvis already ready after utility restoration.");
+            return;
+        }
+        if (!jarvisRecoveryInFlight.compareAndSet(false, true)) {
+            System.out.println("Ciel Debug: OpenJarvis recovery already in progress; duplicate request ignored.");
+            return;
+        }
+        CompletableFuture.runAsync(() -> {
+            try {
+                if (!stillValid.getAsBoolean()) return;
+                if (isJarvisAlive()) return;
+                boolean ready = ensureJarvisServerRunning();
+                if (acceptPowerRestoreRecovery(ready, stillValid, () -> killJarvisAndWait(4))) {
+                    System.out.println("Ciel Debug: OpenJarvis router restored after UPS utility recovery.");
+                } else {
+                    System.err.println("Ciel Warning: OpenJarvis router did not recover after UPS utility restoration.");
+                }
+            } catch (Exception e) {
+                System.err.println("Ciel Warning: OpenJarvis router recovery failed after UPS utility restoration: "
+                        + e.getClass().getSimpleName());
+            } finally {
+                jarvisRecoveryInFlight.set(false);
+            }
+        });
+    }
+
+    /**
+     * Accept a recovery only if the UPS generation is still valid after the
+     * readiness probe. If utility fails again during launch, roll back the
+     * child we just started instead of leaving a stale router running while
+     * Ciel is quiesced.
+     */
+    static boolean acceptPowerRestoreRecovery(boolean ready, BooleanSupplier stillValid, Runnable rollback) {
+        if (ready && stillValid.getAsBoolean()) return true;
+        if (ready && rollback != null) {
+            try { rollback.run(); }
+            catch (RuntimeException e) {
+                System.err.println("Ciel Warning: Could not roll back invalid OpenJarvis recovery: "
+                        + e.getClass().getSimpleName());
+            }
+        }
+        return false;
     }
 
     public static boolean killJarvisAndWait(int timeoutSeconds) {

@@ -51,6 +51,7 @@ public final class ApcUpsService {
     private static int confirmedBatterySamples;
     private static long lastUnknownLogMs;
     private static long onBatterySinceMs;
+    private static long powerGeneration;
 
     private ApcUpsService() {}
 
@@ -106,11 +107,9 @@ public final class ApcUpsService {
         boolean endpoint = canConnect(Settings.getUpsHost(), Settings.getUpsPort());
         StatusSignal status = readStatusSignal(Path.of(Settings.getUpsLogPath()));
         DataSignal data = readDataSignal(Path.of(Settings.getUpsDataLogPath()));
-        boolean known = status.known || data.known;
-        boolean onBattery = status.known ? status.onBattery : data.onBattery;
-        String source = status.known ? "PowerChute status register" :
-                (data.known ? "PowerChute DataLog" : "no fresh UPS signal");
-        return new Snapshot(known, onBattery, data.capacity, data.remainingSeconds, endpoint, source, Instant.now());
+        ReconciledSignal reconciled = reconcileSignals(status, data);
+        return new Snapshot(reconciled.known, reconciled.onBattery, data.capacity, data.remainingSeconds,
+                endpoint, reconciled.source, Instant.now());
     }
 
     private static void pollSafely() {
@@ -152,6 +151,7 @@ public final class ApcUpsService {
         synchronized (LOCK) {
             if (quiesced) return;
             quiesced = true;
+            powerGeneration++;
             CielState.setPowerFailoverPending(true);
             CielState.setPerformingColdShutdown(true);
             CielState.setLockedOut(true);
@@ -184,9 +184,27 @@ public final class ApcUpsService {
             CielState.setPerformingColdShutdown(false);
             CielState.setLockedOut(false);
             CielState.setNextSpeakAt(System.currentTimeMillis() + Settings.getMinGlobalGapSec() * 1000L);
+            long generation = powerGeneration;
             appendLog("utility_restored battery_percent=" + formatCapacity(snapshot.batteryPercent()));
             System.out.println("Ciel UPS: utility restored; pending power-failover shutdown cancelled.");
+            // The quiesce path deliberately stopped OpenJarvis.  Restore it
+            // asynchronously now that utility power is confirmed; otherwise
+            // the JVM survives but media scraping, finance, and speech-routing
+            // requests remain connection-refused until a full restart.
+            CielCompanion.restartJarvisAfterPowerRestore(
+                    () -> isPowerRestoreRecoveryValid(generation));
         }
+    }
+
+    /** A recovery started for an earlier power transition must not revive the
+     * router after a second battery transition has quiesced Ciel again. */
+    public static boolean isPowerRestoreRecoveryValid(long generation) {
+        synchronized (LOCK) { return isRecoveryGenerationValid(quiesced, powerGeneration, generation); }
+    }
+
+    static boolean isRecoveryGenerationValid(boolean currentlyQuiesced, long currentGeneration,
+                                              long requestedGeneration) {
+        return !currentlyQuiesced && currentGeneration == requestedGeneration;
     }
 
     private static void forceShutdownIfStillOnBattery() {
@@ -445,7 +463,17 @@ public final class ApcUpsService {
         } catch (IOException ignored) {}
     }
 
-    private record StatusSignal(boolean known, boolean onBattery) {}
-    private record DataSignal(boolean known, boolean onBattery, OptionalInt capacity,
-                              OptionalLong remainingSeconds) {}
+    static ReconciledSignal reconcileSignals(StatusSignal status, DataSignal data) {
+        if (status.known && data.known && status.onBattery != data.onBattery) {
+            return new ReconciledSignal(false, false, "contradictory PowerChute status/data");
+        }
+        if (status.known) return new ReconciledSignal(true, status.onBattery, "PowerChute status register");
+        if (data.known) return new ReconciledSignal(true, data.onBattery, "PowerChute DataLog");
+        return new ReconciledSignal(false, false, "no fresh UPS signal");
+    }
+
+    record StatusSignal(boolean known, boolean onBattery) {}
+    record DataSignal(boolean known, boolean onBattery, OptionalInt capacity,
+                      OptionalLong remainingSeconds) {}
+    record ReconciledSignal(boolean known, boolean onBattery, String source) {}
 }
