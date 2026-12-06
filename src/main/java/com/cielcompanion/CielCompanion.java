@@ -35,6 +35,7 @@ import java.nio.file.StandardOpenOption;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -60,6 +61,9 @@ public class CielCompanion {
     private static final Path SHUTDOWN_FLAG_PATH = Paths.get(System.getenv("LOCALAPPDATA") + File.separator + "CielCompanion", "clean_shutdown.flag");
     private static Process jarvisProcess;
     private static final AtomicBoolean jarvisRecoveryInFlight = new AtomicBoolean();
+    private static final AtomicLong lastJarvisRecoveryAttempt = new AtomicLong(0L);
+    private static ScheduledExecutorService routerWatchdog;
+    private static final long ROUTER_RECOVERY_COOLDOWN_MS = 60_000L;
 
     public static void main(String[] args) {
         System.setProperty("jdk.http.auth.tunneling.disabledSchemes", "");
@@ -216,6 +220,7 @@ public class CielCompanion {
             
             if (voiceListener != null) voiceListener.close();
             if (scheduler != null) scheduler.shutdown();
+            if (routerWatchdog != null) routerWatchdog.shutdownNow();
             ApcUpsService.stop();
             SpeechService.cleanup();
             
@@ -312,7 +317,59 @@ public class CielCompanion {
         };
         scheduler = Executors.newSingleThreadScheduledExecutor();
         scheduler.scheduleWithFixedDelay(mainTask, 0, Settings.getCheckIntervalMs(), TimeUnit.MILLISECONDS);
-        // REMOVED: keepLocalModelsAlive() scheduler which was causing the Maven Error!
+        startRouterWatchdog();
+    }
+
+    /**
+     * Keep the local OpenJarvis child recoverable after a runtime failure.
+     * Startup and UPS recovery are not enough: the Python child can exit or
+     * lose its listener while the Java companion remains healthy.  This
+     * watchdog only performs a bounded readiness probe and one background
+     * restart attempt; it never starts a second child while one is in flight,
+     * and it stays quiet while UPS quiesce or shutdown is active.
+     */
+    private static synchronized void startRouterWatchdog() {
+        if (routerWatchdog != null && !routerWatchdog.isShutdown()) return;
+        routerWatchdog = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread thread = new Thread(r, "Ciel-Router-Watchdog");
+            thread.setDaemon(true);
+            return thread;
+        });
+        routerWatchdog.scheduleWithFixedDelay(CielCompanion::checkRouterAndRecover,
+                20, 30, TimeUnit.SECONDS);
+    }
+
+    private static void checkRouterAndRecover() {
+        try {
+            if (CielState.isPerformingColdShutdown() || ApcUpsService.isQuiesced()) return;
+            if (isJarvisAlive()) return;
+
+            long now = System.currentTimeMillis();
+            long previous = lastJarvisRecoveryAttempt.get();
+            if (now - previous < ROUTER_RECOVERY_COOLDOWN_MS) return;
+            if (!lastJarvisRecoveryAttempt.compareAndSet(previous, now)) return;
+            if (!jarvisRecoveryInFlight.compareAndSet(false, true)) return;
+
+            CompletableFuture.runAsync(() -> {
+                try {
+                    if (CielState.isPerformingColdShutdown() || ApcUpsService.isQuiesced()) return;
+                    if (isJarvisAlive()) return;
+                    System.err.println("Ciel Router Recovery: OpenJarvis is offline; attempting a bounded background restart.");
+                    boolean ready = ensureJarvisServerRunning();
+                    if (ready) {
+                        System.out.println("Ciel Router Recovery: OpenJarvis restored after an offline detection.");
+                    } else {
+                        System.err.println("Ciel Router Recovery: OpenJarvis restart did not become ready; will retry after cooldown.");
+                    }
+                } catch (Exception e) {
+                    System.err.println("Ciel Router Recovery: restart attempt failed: " + e.getClass().getSimpleName());
+                } finally {
+                    jarvisRecoveryInFlight.set(false);
+                }
+            });
+        } catch (Exception e) {
+            System.err.println("Ciel Router Recovery: watchdog probe failed: " + e.getClass().getSimpleName());
+        }
     }
 
     private static void startBackgroundInitialization(
@@ -324,8 +381,13 @@ public class CielCompanion {
         new Thread(() -> {
             try {
                 CompletableFuture.runAsync(() -> {
-                    if (ensureJarvisServerRunning() && waitForInferenceEngines()) {
-                        com.cielcompanion.ai.AIEngine.warmUpModels();
+                    if (!jarvisRecoveryInFlight.compareAndSet(false, true)) return;
+                    try {
+                        if (ensureJarvisServerRunning() && waitForInferenceEngines()) {
+                            com.cielcompanion.ai.AIEngine.warmUpModels();
+                        }
+                    } finally {
+                        jarvisRecoveryInFlight.set(false);
                     }
                 });
 
@@ -374,7 +436,16 @@ public class CielCompanion {
         System.out.println("Ciel Debug: Checking for existing OpenJarvis Swarm server on port 8000...");
         
         if (isPortInUse(8000)) {
-            System.err.println("[Ciel Router Startup] Port 8000 is already occupied; the existing listener was left alone.");
+            if (isJarvisAlive()) {
+                System.out.println("[Ciel Router Startup] OpenJarvis is already ready on port 8000.");
+                return true;
+            }
+            System.err.println("[Ciel Router Startup] Port 8000 is occupied but its readiness endpoint is unavailable; leaving the unknown listener untouched.");
+            return false;
+        }
+
+        if (jarvisProcess != null && jarvisProcess.isAlive()) {
+            System.err.println("[Ciel Router Startup] The managed OpenJarvis process is alive but not ready; no duplicate process will be started.");
             return false;
         }
 
