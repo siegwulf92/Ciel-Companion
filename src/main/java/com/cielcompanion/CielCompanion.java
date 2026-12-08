@@ -124,6 +124,9 @@ public class CielCompanion {
             SpeechService.initialize(voiceListener);
             HabitTrackerService.initialize();
             GameMonitorService.initialize();
+            // Silent bookkeeping uses this existing loop; it never speaks,
+            // invokes a provider, or creates another scheduler.
+            DeviceCloseoutService.initialize();
             startMainLoop(emotionManager);
             
             System.out.println("Ciel Debug: Priority Speech & Tracking systems initialized. Proceeding with heavy loads.");
@@ -312,6 +315,7 @@ public class CielCompanion {
             try {
                 if (ApcUpsService.isQuiesced()) return;
                 CielController.checkAndSpeak();
+                DeviceCloseoutService.check();
                 emotionManager.update();
             } catch (Exception e) { e.printStackTrace(); }
         };
