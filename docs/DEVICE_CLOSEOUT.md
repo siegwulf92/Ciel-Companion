@@ -1,7 +1,8 @@
 # Silent device closeout
 
-Ciel records one compact closeout for the previous local workday after 06:00
-America/New_York. The check runs from the existing companion loop and does not
+Ciel prepares one compact closeout for the previous local workday at 05:55
+America/New_York, giving the existing bridge time to transfer it before the
+06:00 deadline. The check runs from the existing companion loop and does not
 create speech, model requests, or a second scheduler.
 
 Each device/workday is keyed by a stable report name:
@@ -9,6 +10,8 @@ Each device/workday is keyed by a stable report name:
 `Ciel_Device_Closeout_<device>_<YYYY-MM-DD>.json`
 
 The local state separates `generation`, `queue`, `send`, and `receiver_ack`.
+The report includes the exact Eastern deadline and preparation timestamp; the
+receiving bridge's timestamp, not the sender's clock, determines `on_time`.
 The report is written atomically under `Ciel/finance`; the existing authenticated
 memory-sync report channel transfers it when a peer is reachable. A reconnect
 after the cutoff creates one bounded late catch-up for the previous workday.

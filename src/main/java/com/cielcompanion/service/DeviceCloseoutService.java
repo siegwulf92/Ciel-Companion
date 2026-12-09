@@ -33,15 +33,17 @@ import java.util.concurrent.locks.ReentrantLock;
  * Silent, idempotent end-of-day device closeout.
  *
  * The closeout is deliberately not a voice event and does not call a model.
- * Ciel writes one small report for the previous local workday after 06:00 ET;
- * the existing memory-sync report loop carries it when the peer is reachable.
+ * Ciel prepares one small report for the previous local workday at 05:55 ET;
+ * the existing memory-sync report loop carries it before the 06:00 deadline
+ * when the peer is reachable.
  * Generation, queueing, transfer, and receiver acknowledgement remain separate
  * durable stages so a restart or lost acknowledgement cannot duplicate it.
  */
 public final class DeviceCloseoutService {
     public static final ZoneId ZONE = ZoneId.of("America/New_York");
     public static final LocalTime CUTOFF = LocalTime.of(6, 0);
-    private static final LocalTime ON_TIME_GRACE = LocalTime.of(6, 0, 30);
+    /** Prepare early enough for the bridge's normal 60-second sync cycle. */
+    public static final LocalTime PREPARE_TIME = LocalTime.of(5, 55);
     private static final DateTimeFormatter DATE = DateTimeFormatter.ISO_LOCAL_DATE;
     private static final Path STATE = ProjectPaths.root().resolve(".local/device-closeout/state.json");
     private static final Path RECEIPTS = ProjectPaths.root().resolve(".local/device-closeout/receipts.json");
@@ -63,7 +65,7 @@ public final class DeviceCloseoutService {
             // workday record safely.
             readState();
             initialized = true;
-            System.out.println("[Ciel Closeout] Ready; cutoff=" + CUTOFF + " " + ZONE);
+            System.out.println("[Ciel Closeout] Ready; prepare=" + PREPARE_TIME + ", cutoff=" + CUTOFF + " " + ZONE);
         } catch (Exception e) {
             System.err.println("[Ciel Closeout] Initialization deferred: " + e.getClass().getSimpleName());
         } finally {
@@ -79,7 +81,7 @@ public final class DeviceCloseoutService {
             try {
                 refreshReceiverAcknowledgements();
                 ZonedDateTime now = ZonedDateTime.now(ZONE);
-                if (now.toLocalTime().isBefore(CUTOFF)) return;
+                if (now.toLocalTime().isBefore(PREPARE_TIME)) return;
                 LocalDate workday = now.toLocalDate().minusDays(1);
                 JsonObject state = readState();
                 JsonArray records = records(state);
@@ -114,7 +116,7 @@ public final class DeviceCloseoutService {
                     persistState(state);
                     return;
                 }
-                boolean late = now.toLocalTime().isAfter(ON_TIME_GRACE);
+                boolean late = now.toLocalTime().isAfter(CUTOFF);
                 JsonObject created = createRecord(device, workday, name, now, late);
                 replaceRecord(records, existing, created);
                 writeReport(created);
@@ -138,7 +140,7 @@ public final class DeviceCloseoutService {
 
     /** Exposed for deterministic boundary tests. */
     public static boolean isDue(ZonedDateTime now) {
-        return !now.withZoneSameInstant(ZONE).toLocalTime().isBefore(CUTOFF);
+        return !now.withZoneSameInstant(ZONE).toLocalTime().isBefore(PREPARE_TIME);
     }
 
     /** Generate one isolated closeout in a supplied root without live state. */
@@ -153,9 +155,10 @@ public final class DeviceCloseoutService {
         Path report = reportDir.resolve(reportName(safeDevice, workday));
         if (Files.isRegularFile(report)) return report;
         JsonObject row = createRecord(safeDevice, workday, report.getFileName().toString(), local,
-                local.toLocalTime().isAfter(ON_TIME_GRACE));
+                local.toLocalTime().isAfter(CUTOFF));
         row.addProperty("status", "queued");
         row.addProperty("delivery_policy", "approved-memory-sync-only");
+        row.addProperty("sender_ready_by_deadline", !row.get("late").getAsBoolean());
         writeAtomically(report, JSON.create().toJson(row));
         return report;
     }
@@ -168,6 +171,7 @@ public final class DeviceCloseoutService {
         row.addProperty("queue", "queued");
         row.addProperty("send", "pending");
         row.addProperty("receiver_ack", "pending");
+        row.addProperty("deadline_at", workday.plusDays(1).atTime(CUTOFF).atZone(ZONE).toInstant().toString());
         row.addProperty("generated_at", generated);
         row.addProperty("queued_at", generated);
         row.addProperty("silent", true);
@@ -194,6 +198,7 @@ public final class DeviceCloseoutService {
         report.remove("source");
         report.addProperty("status", "queued");
         report.addProperty("delivery_policy", "approved-memory-sync-only");
+        report.addProperty("sender_ready_by_deadline", !row.get("late").getAsBoolean());
         report.addProperty("generated_at", text(row, "generated_at", InstantFallback.now()));
         String json = JSON.create().toJson(report);
         writeAtomically(target, json);
@@ -224,6 +229,9 @@ public final class DeviceCloseoutService {
                         row.addProperty("send", "sent");
                         row.addProperty("receiver_ack", "acknowledged");
                         row.addProperty("acknowledged_at", text(receipt, "at", InstantFallback.now()));
+                        if (receipt.has("on_time") && receipt.get("on_time").isJsonPrimitive()) {
+                            row.addProperty("receiver_on_time", receipt.get("on_time").getAsBoolean());
+                        }
                         changed = true;
                     }
                 }
