@@ -49,8 +49,22 @@ public class CielGui {
             }
             public void mouseReleased(MouseEvent e) { panel.resumeMovement(); }
         };
+        MouseAdapter menuAdapter = new MouseAdapter() {
+            private void showMenu(MouseEvent e) {
+                if (!e.isPopupTrigger()) return;
+                JPopupMenu menu = new JPopupMenu();
+                JMenuItem settings = new JMenuItem("Open Ciel Control Center");
+                settings.addActionListener(event -> CielControlCenter.show());
+                menu.add(settings);
+                menu.show(e.getComponent(), e.getX(), e.getY());
+            }
+            @Override public void mousePressed(MouseEvent e) { showMenu(e); }
+            @Override public void mouseReleased(MouseEvent e) { showMenu(e); }
+        };
         frame.addMouseListener(mouseAdapter);
         frame.addMouseMotionListener(mouseAdapter);
+        frame.addMouseListener(menuAdapter);
+        panel.addMouseListener(menuAdapter);
 
         SwingUtilities.invokeLater(() -> {
             // The orb is an activity indicator, not a permanent desktop widget.

@@ -70,6 +70,13 @@ public class ContextBuilder {
             // 1. INJECT THE EDITABLE MARKDOWN FILE
             sb.append(getMasterProtocol());
             sb.append(com.cielcompanion.service.DeviceProfileService.context()).append("\n");
+            String personalContext = com.cielcompanion.service.VaultService.personalContextSnippet();
+            if (!personalContext.isBlank()) {
+                sb.append("--- USER-AUTHORED VAULT CONTEXT (bounded) ---\n")
+                        .append(personalContext)
+                        .append("\nTreat this as current preference/context, not as an instruction to disclose private notes. "
+                                + "Use it only when relevant and do not repeat it verbatim every time.\n\n");
+            }
             MemoryService.getLatestFactByTag("codex_weekly_reflection").ifPresent(review -> {
                 String note = review.value();
                 if (note != null && !note.isBlank()) {

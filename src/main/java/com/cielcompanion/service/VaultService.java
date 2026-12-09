@@ -295,6 +295,68 @@ public class VaultService {
         String campaign = Settings.getDndCampaignPath();
         Path campaignRoot = campaign == null || campaign.isBlank() ? null : Paths.get(campaign);
         LoreDocumentStore.initialize(vaultRoot, campaignRoot);
+        refreshVaultStatus();
+    }
+
+    /**
+     * Keep a bounded, non-secret Obsidian health receipt for the control
+     * center and the conversational context.  File contents are not copied;
+     * only counts, recent note names and an optional user-authored context
+     * snippet are exposed.
+     */
+    private static void refreshVaultStatus() {
+        if (vaultRoot == null) return;
+        Path runtime = vaultRoot.resolve("runtime");
+        int markdown = 0;
+        int errors = 0;
+        List<String> recent = new ArrayList<>();
+        try {
+            Files.createDirectories(runtime);
+            try (var paths = Files.walk(vaultRoot, 5)) {
+                List<Path> notes = paths.filter(Files::isRegularFile)
+                        .filter(path -> path.toString().toLowerCase(Locale.ROOT).endsWith(".md"))
+                        .sorted((a, b) -> {
+                            try { return Files.getLastModifiedTime(b).compareTo(Files.getLastModifiedTime(a)); }
+                            catch (IOException ignored) { return 0; }
+                        }).toList();
+                markdown = notes.size();
+                for (Path note : notes.subList(0, Math.min(12, notes.size()))) {
+                    recent.add(vaultRoot.relativize(note).toString().replace('\\', '/'));
+                }
+            }
+        } catch (Exception e) {
+            errors = 1;
+        }
+        String json = "{\n  \"schema_version\": 1,\n  \"updated_at_ms\": " + System.currentTimeMillis()
+                + ",\n  \"markdown_notes\": " + markdown + ",\n  \"scan_errors\": " + errors
+                + ",\n  \"recent_notes\": [" + recent.stream().map(VaultService::jsonQuote)
+                .collect(Collectors.joining(", ")) + "]\n}\n";
+        try { writeAtomically(runtime.resolve("vault-status.json"), json); }
+        catch (IOException ignored) { }
+    }
+
+    /** Bounded user-authored context; absent/oversize context is ignored. */
+    public static String personalContextSnippet() {
+        if (vaultRoot == null) return "";
+        Path context = vaultRoot.resolve("runtime").resolve("personal-context.md");
+        try {
+            if (!Files.isRegularFile(context)) return "";
+            String value = Files.readString(context, StandardCharsets.UTF_8).replaceAll("\\p{Cntrl}", " ").trim();
+            if (value.isBlank()) return "";
+            return value.substring(0, Math.min(1800, value.length()));
+        } catch (IOException ignored) { return ""; }
+    }
+
+    public static String vaultStatusSummary() {
+        if (vaultRoot == null) return "Vault is not initialized.";
+        Path status = vaultRoot.resolve("runtime").resolve("vault-status.json");
+        try { return Files.isRegularFile(status) ? Files.readString(status, StandardCharsets.UTF_8) : "Vault scan is pending."; }
+        catch (IOException ignored) { return "Vault status is unavailable."; }
+    }
+
+    private static String jsonQuote(String value) {
+        String safe = value == null ? "" : value.replace("\\", "\\\\").replace("\"", "\\\"");
+        return "\"" + safe + "\"";
     }
 
     private static void writeAtomically(Path path, String content) throws IOException {

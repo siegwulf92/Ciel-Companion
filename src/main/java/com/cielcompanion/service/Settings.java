@@ -32,6 +32,9 @@ public class Settings {
     private static String TTS_PRIMARY_PROVIDER;
     private static String TTS_FALLBACK_PROVIDER;
     private static String TTS_INSTRUCTIONS;
+    private static String LOCAL_TTS_VOICE_NAME;
+    private static String LOCAL_TTS_LANGUAGE_CODE;
+    private static int LOCAL_TTS_RATE;
 
     private static String VOICE_NAME_HINT;
     private static String VOICE_LANGUAGE_CODE;
@@ -330,6 +333,13 @@ public class Settings {
             AZURE_MONTHLY_LIMIT_HOURS = Long.parseLong(props.getProperty("azure.speech.limitHours", "5"));
             AZURE_MONTHLY_LIMIT_CHARACTERS = Long.parseLong(props.getProperty("azure.speech.limitCharacters", "450000"));
 
+            // Local SAPI is an explicit, forward-facing option.  It never
+            // receives credentials and falls back to the configured hosted
+            // providers when the requested Windows voice is unavailable.
+            LOCAL_TTS_VOICE_NAME = props.getProperty("ciel.localTts.voiceName", "Microsoft Haruka Desktop").trim();
+            LOCAL_TTS_LANGUAGE_CODE = props.getProperty("ciel.localTts.languageCode", "ja-JP").trim();
+            LOCAL_TTS_RATE = (int) parseLong(props.getProperty("ciel.localTts.rate", "0"), 0L, -10L, 10L);
+
             // Accept both the documented lowercase property and the
             // conventional uppercase secret-file name. Environment wins.
             BREEZE_API_KEY = firstNonBlank(System.getenv("BREEZE_API_KEY"),
@@ -458,6 +468,9 @@ public class Settings {
     public static String getTtsPrimaryProvider() { return TTS_PRIMARY_PROVIDER; }
     public static String getTtsFallbackProvider() { return TTS_FALLBACK_PROVIDER; }
     public static String getTtsInstructions() { return TTS_INSTRUCTIONS; }
+    public static String getLocalTtsVoiceName() { return LOCAL_TTS_VOICE_NAME; }
+    public static String getLocalTtsLanguageCode() { return LOCAL_TTS_LANGUAGE_CODE; }
+    public static int getLocalTtsRate() { return LOCAL_TTS_RATE; }
     public static String getVoiceLanguageCode() { return VOICE_LANGUAGE_CODE; }
     public static int getTtsRate() { return TTS_RATE; }
     public static int getTtsRateAnnoyed() { return TTS_RATE_ANNOYED; }

@@ -17,6 +17,7 @@ import java.awt.Robot;
 import java.awt.event.KeyEvent;
 import java.io.File;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.Base64;
 import java.util.Comparator;
 import java.util.List;
@@ -823,11 +824,19 @@ public class SpeechService {
             AzureSpeechService.isIntentionalCancellation = false;
 
             boolean breezeSuccess = false;
+            boolean localSuccess = false;
             String deliveryProvider = "none";
+            // A user-selected local profile is tried first and does not spend
+            // Breeze/Azure credits.  If Windows cannot provide that voice,
+            // the normal hosted fallback chain remains available.
+            if ("local".equalsIgnoreCase(Settings.getTtsPrimaryProvider())) {
+                localSuccess = speakWithLocalSapi(text, langCode, taskGeneration);
+                if (localSuccess) deliveryProvider = "sapi-local";
+            }
             // Once a Breeze file exists, it is the preferred local voice. A
             // miss does not spend credits or delay speech: Azure supplies the
             // line immediately and queues a one-time Breeze prefetch below.
-            if (BreezeSpeechService.isAvailable() && breezeEligible) {
+            if (!localSuccess && BreezeSpeechService.isAvailable() && breezeEligible) {
                 boolean breezeCacheHit = BreezeSpeechService.isCached(text, key, style, pitch, langCode);
                 boolean warmupComplete = Settings.isBreezeDynamicPrimary()
                         && BreezeSpeechService.isWarmupComplete();
@@ -844,7 +853,7 @@ public class SpeechService {
             }
 
             boolean azureSuccess = false;
-            if (!breezeSuccess && gameLaunchWindowOpen() && AzureSpeechService.isAvailable()) {
+            if (!localSuccess && !breezeSuccess && gameLaunchWindowOpen() && AzureSpeechService.isAvailable()) {
                 azureSuccess = AzureSpeechService.speak(text, key, style, pitch, langCode);
                 if (azureSuccess) {
                     deliveryProvider = "azure";
@@ -871,8 +880,8 @@ public class SpeechService {
                 }
             }
 
-            boolean sapiSuccess = false;
-            if (!azureSuccess && !breezeSuccess && gameLaunchWindowOpen() && !AzureSpeechService.isIntentionalCancellation
+            boolean sapiSuccess = localSuccess;
+            if (!localSuccess && !azureSuccess && !breezeSuccess && gameLaunchWindowOpen() && !AzureSpeechService.isIntentionalCancellation
                     && taskGeneration == speechGeneration.get() && !Thread.currentThread().isInterrupted()) {
                 System.out.println("Ciel Debug: SAPI Speaking (Clean Fallback): \"" + text + "\"");
 
@@ -888,8 +897,8 @@ public class SpeechService {
                     fallbackWav = File.createTempFile("ciel_sapi_fallback_", ".wav", localDir);
                     String safeWavPath = fallbackWav.getAbsolutePath().replace("'", "''");
                     psScript += safeWavPath + "'); "
-                        + "try { $s.SelectVoice('Microsoft Haruka Desktop'); } catch { try { $s.SelectVoiceByHints('Female') } catch {} } "
-                        + "$s.Rate = 0; "
+                        + "try { $s.SelectVoice('" + escapePowerShellSingleQuoted(Settings.getLocalTtsVoiceName()) + "'); } catch { try { $s.SelectVoiceByHints('Female') } catch {} } "
+                        + "$s.Rate = " + Settings.getLocalTtsRate() + "; "
                         + "$s.SpeakSsml('" + safeSsml + "'); "
                         + "$s.Dispose();";
                 } catch (Exception e) {
@@ -948,6 +957,49 @@ public class SpeechService {
             if (ShortTermMemoryService.getMemory().isInPrivilegedMode()) {
                 ShortTermMemoryService.getMemory().setPrivilegedMode(true, 15);
             }
+        }
+    }
+
+    private static String escapePowerShellSingleQuoted(String value) {
+        return (value == null ? "" : value).replace("'", "''");
+    }
+
+    /** Try the explicitly selected local Windows voice without network use. */
+    private static boolean speakWithLocalSapi(String text, String langCode, long taskGeneration) {
+        if (text == null || text.isBlank() || taskGeneration != speechGeneration.get()
+                || Thread.currentThread().isInterrupted()) return false;
+        File fallbackWav = null;
+        try {
+            File localDir = new File(".local");
+            if (!localDir.exists()) localDir.mkdirs();
+            fallbackWav = File.createTempFile("ciel_sapi_local_", ".wav", localDir);
+            String safeWavPath = fallbackWav.getAbsolutePath().replace("'", "''");
+            String safeSsml = AzureSpeechService.buildFallbackSsml(text, langCode).replace("'", "''");
+            String psScript = "$OutputEncoding = [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+                    + "Add-Type -AssemblyName System.Speech; "
+                    + "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+                    + "$s.SetOutputToWaveFile('" + safeWavPath + "'); "
+                    + "try { $s.SelectVoice('" + escapePowerShellSingleQuoted(Settings.getLocalTtsVoiceName()) + "'); } catch { return } "
+                    + "$s.Rate = " + Settings.getLocalTtsRate() + "; "
+                    + "$s.SpeakSsml('" + safeSsml + "'); $s.Dispose();";
+            String encoded = Base64.getEncoder().encodeToString(psScript.getBytes(StandardCharsets.UTF_16LE));
+            ProcessBuilder pb = new ProcessBuilder(com.cielcompanion.util.ProjectPaths.windowlessCommand(java.util.List.of(
+                    "pwsh.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded)))
+                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                    .redirectError(ProcessBuilder.Redirect.DISCARD);
+            Process process = pb.start();
+            activeProcess.set(process);
+            boolean finished = process.waitFor(Math.max(15, Math.min(90, (estimateSpeechDuration(text) / 1000) + 10)), TimeUnit.SECONDS);
+            if (!finished || process.exitValue() != 0 || taskGeneration != speechGeneration.get()) {
+                if (process.isAlive()) process.destroyForcibly();
+                return false;
+            }
+            return AzureSpeechService.playProviderWavFile(fallbackWav, "SapiLocal", false, text);
+        } catch (Exception ignored) {
+            return false;
+        } finally {
+            activeProcess.set(null);
+            if (fallbackWav != null) try { Files.deleteIfExists(fallbackWav.toPath()); } catch (Exception ignored) { fallbackWav.deleteOnExit(); }
         }
     }
 
