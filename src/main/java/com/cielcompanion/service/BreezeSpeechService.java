@@ -236,6 +236,9 @@ public final class BreezeSpeechService {
                     ? connection.getInputStream() : connection.getErrorStream();
             byte[] audio = response == null ? new byte[0] : readAll(response);
             if (status < 200 || status >= 300 || audio.length < 64) {
+                if (status >= 400 && status < 500 && status != 408 && status != 429) {
+                    BreezeUsageTracker.releaseDefinitiveRejection(text);
+                }
                 System.err.println("[Breeze TTS] Generation failed (HTTP " + status + "); Azure fallback scheduled.");
                 return false;
             }
