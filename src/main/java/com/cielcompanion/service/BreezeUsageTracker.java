@@ -29,8 +29,77 @@ import java.util.UUID;
  */
 public final class BreezeUsageTracker {
     private static final Object LOCK = new Object();
+    private static final ThreadLocal<ReservationReceipt> LAST_RESERVATION = new ThreadLocal<>();
     private static final Path FILE = Path.of(".local", "breeze_usage.properties");
     private static final String PREFIX = "breeze_tts_usage:";
+
+    private record ReservationReceipt(String requestId, String day, long credits, boolean localOnly) {}
+
+    /**
+     * Release a reservation only when the provider returned a definitive
+     * client-side rejection. A timeout, connection reset, 5xx, or 2xx with
+     * unusable audio remains reserved because the provider may have accepted
+     * the request and the account cannot be queried safely from here.
+     */
+    public static void releaseDefinitiveRejection(String text) {
+        long credits = creditsFor(text);
+        ReservationReceipt receipt = LAST_RESERVATION.get();
+        LAST_RESERVATION.remove();
+        if (receipt != null && receipt.requestId() != null && !receipt.requestId().isBlank()) {
+            if (!releaseShared(receipt)) {
+                if (receipt.localOnly()) releaseLocalCredits(credits);
+            }
+            return;
+        }
+        releaseLocalCredits(credits);
+    }
+
+    private static void releaseLocalCredits(long credits) {
+        synchronized (LOCK) {
+            String day = LocalDate.now(ZoneId.of("America/New_York")).toString();
+            Properties current = read();
+            if (!day.equals(current.getProperty("day"))) return;
+            long used = parseLong(current.getProperty("credits"), 0L);
+            long remaining = Math.max(0L, used - credits);
+            current.setProperty("credits", Long.toString(remaining));
+            if (write(current)) {
+                System.out.println("[Breeze TTS] Released unbilled local reservation credits=" + credits
+                        + " (definitive provider rejection).");
+            }
+        }
+    }
+
+    private static boolean releaseShared(ReservationReceipt receipt) {
+        Path output = null;
+        Process process = null;
+        try {
+            Path root = com.cielcompanion.util.ProjectPaths.root();
+            Path directory = root.resolve(".local/breeze-reservations");
+            Files.createDirectories(directory);
+            output = Files.createTempFile(directory, "release-", ".json");
+            process = new ProcessBuilder(com.cielcompanion.util.ProjectPaths.pythonBackgroundExecutable(),
+                    root.resolve("tools/memory-sync/breeze_quorum.py").toString(),
+                    "--request-id", receipt.requestId(), "--release-request-id", receipt.requestId(),
+                    "--release-day", receipt.day(), "--output", output.toString())
+                    .directory(root.toFile()).redirectError(ProcessBuilder.Redirect.DISCARD).start();
+            if (!process.waitFor(5, java.util.concurrent.TimeUnit.SECONDS)) {
+                process.destroyForcibly();
+                return false;
+            }
+            if (!Files.isRegularFile(output) || Files.size(output) > 4096) return false;
+            JsonObject result = JsonParser.parseString(Files.readString(output, java.nio.charset.StandardCharsets.UTF_8)).getAsJsonObject();
+            boolean released = result.has("released") && result.get("released").isJsonPrimitive()
+                    && result.get("released").getAsBoolean();
+            if (released) System.out.println("[Breeze TTS] Released unbilled paired reservation request=" + receipt.requestId() + ".");
+            return released;
+        } catch (Exception failure) {
+            System.err.println("[Breeze TTS] Could not release definitive rejection reservation (" + failure.getClass().getSimpleName() + ").");
+            return false;
+        } finally {
+            if (process != null && process.isAlive()) process.destroyForcibly();
+            if (output != null) try { Files.deleteIfExists(output); } catch (IOException ignored) { }
+        }
+    }
 
     private BreezeUsageTracker() {}
 
@@ -71,6 +140,8 @@ public final class BreezeUsageTracker {
                         && "local-only".equals(result.get("mode").getAsString());
                 boolean localReserved = result.has("local_reserved") && result.get("local_reserved").isJsonPrimitive()
                         && result.get("local_reserved").getAsBoolean();
+                String receiptId = result.has("request_id") && result.get("request_id").isJsonPrimitive()
+                        ? result.get("request_id").getAsString() : requestId;
                 String reason = result.has("reason") && result.get("reason").isJsonPrimitive()
                         ? result.get("reason").getAsString() : (confirmed ? "both-confirmed" : "unknown");
                 if (!confirmed && Settings.isBreezeLocalFallbackWhenPeerOffline()
@@ -80,6 +151,7 @@ public final class BreezeUsageTracker {
                     // unreachable) or explicitly says no peer is configured.
                     // Only the latter needs a local ledger write here.
                     boolean accepted = localReserved || reserveLocal(credits, source);
+                    if (accepted) LAST_RESERVATION.set(new ReservationReceipt(receiptId, requestDay, credits, true));
                     System.out.println("[Breeze TTS] " + (accepted
                             ? "Peer unavailable; using Breeze with bounded local reservation"
                             : "Local Breeze allowance exhausted; Azure fallback")
@@ -88,6 +160,7 @@ public final class BreezeUsageTracker {
                 }
                 System.out.println("[Breeze TTS] Two-device reservation "
                         + (confirmed ? "confirmed" : "declined; Azure fallback") + " (reason=" + reason + ")");
+                if (confirmed) LAST_RESERVATION.set(new ReservationReceipt(receiptId, requestDay, credits, false));
                 return confirmed;
             } catch (Exception unavailable) {
                 System.err.println("[Breeze TTS] Two-device reservation unavailable; Azure fallback (" + unavailable.getClass().getSimpleName() + ").");
@@ -116,7 +189,9 @@ public final class BreezeUsageTracker {
 
     /** Reserve in the facts database replicated by the authenticated memory bridge. */
     private static Boolean reserveShared(long credits, String text) {
-        String day = LocalDate.now().toString();
+        // The grant resets on the user's Eastern day, not the host JVM's
+        // default/UTC day. Keep shared and local reservations on one boundary.
+        String day = LocalDate.now(ZoneId.of("America/New_York")).toString();
         try (Connection db = DatabaseManager.getConnection()) {
             String device = deviceId(db);
             seedLegacy(db, device, day);
