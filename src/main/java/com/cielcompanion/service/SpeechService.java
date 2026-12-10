@@ -870,6 +870,15 @@ public class SpeechService {
             // default, but remains opt-in for public builds.
             if (!localSuccess && !breezeSuccess && Settings.isLocalTtsFallbackBeforeAzure()
                     && !ReportSpeechPolicy.isReportKey(key)) {
+                if (KoboldLocalTtsService.isConfigured()) {
+                    localSuccess = KoboldLocalTtsService.speak(text);
+                    if (localSuccess) {
+                        deliveryProvider = "qwen-local";
+                    }
+                }
+            }
+            if (!localSuccess && !breezeSuccess && Settings.isLocalTtsFallbackBeforeAzure()
+                    && !ReportSpeechPolicy.isReportKey(key)) {
                 localSuccess = speakWithLocalSapi(text, langCode, taskGeneration);
                 if (localSuccess) {
                     deliveryProvider = "sapi-local";

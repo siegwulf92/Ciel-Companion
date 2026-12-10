@@ -35,6 +35,8 @@ public class Settings {
     private static String LOCAL_TTS_VOICE_NAME;
     private static String LOCAL_TTS_LANGUAGE_CODE;
     private static String LOCAL_TTS_REFERENCE_FILE_NAME;
+    private static String LOCAL_TTS_KOBOLD_ENDPOINT;
+    private static boolean LOCAL_TTS_KOBOLD_ENABLED;
     private static int LOCAL_TTS_RATE;
     private static boolean LOCAL_TTS_FALLBACK_BEFORE_AZURE;
 
@@ -342,6 +344,8 @@ public class Settings {
             LOCAL_TTS_LANGUAGE_CODE = props.getProperty("ciel.localTts.languageCode", "ja-JP").trim();
             LOCAL_TTS_REFERENCE_FILE_NAME = props.getProperty(
                     "ciel.localTts.referenceFileName", "session restored...wav").trim();
+            LOCAL_TTS_KOBOLD_ENDPOINT = props.getProperty("ciel.localTts.koboldEndpoint", "").trim();
+            LOCAL_TTS_KOBOLD_ENABLED = Boolean.parseBoolean(props.getProperty("ciel.localTts.koboldEnabled", "false"));
             LOCAL_TTS_RATE = (int) parseLong(props.getProperty("ciel.localTts.rate", "0"), 0L, -10L, 10L);
             LOCAL_TTS_FALLBACK_BEFORE_AZURE = Boolean.parseBoolean(props.getProperty(
                     "ciel.localTts.fallbackBeforeAzure", Boolean.toString(!RuntimeProfile.isPublicBuild())));
@@ -477,6 +481,8 @@ public class Settings {
     public static String getLocalTtsVoiceName() { return LOCAL_TTS_VOICE_NAME; }
     public static String getLocalTtsLanguageCode() { return LOCAL_TTS_LANGUAGE_CODE; }
     public static String getLocalTtsReferenceFileName() { return LOCAL_TTS_REFERENCE_FILE_NAME; }
+    public static String getLocalTtsKoboldEndpoint() { return LOCAL_TTS_KOBOLD_ENDPOINT; }
+    public static boolean isLocalTtsKoboldEnabled() { return LOCAL_TTS_KOBOLD_ENABLED; }
     public static int getLocalTtsRate() { return LOCAL_TTS_RATE; }
     public static boolean isLocalTtsFallbackBeforeAzure() { return LOCAL_TTS_FALLBACK_BEFORE_AZURE; }
     public static String getVoiceLanguageCode() { return VOICE_LANGUAGE_CODE; }
