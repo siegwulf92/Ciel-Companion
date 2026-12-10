@@ -116,7 +116,9 @@ public final class BreezeUsageTracker {
 
     /** Reserve in the facts database replicated by the authenticated memory bridge. */
     private static Boolean reserveShared(long credits, String text) {
-        String day = LocalDate.now().toString();
+        // The grant resets on the user's Eastern day, not the host JVM's
+        // default/UTC day. Keep shared and local reservations on one boundary.
+        String day = LocalDate.now(ZoneId.of("America/New_York")).toString();
         try (Connection db = DatabaseManager.getConnection()) {
             String device = deviceId(db);
             seedLegacy(db, device, day);

@@ -88,6 +88,7 @@ public class SpeechService {
             try {
                 AzureSpeechService.initialize();
                 BreezeSpeechService.initialize();
+                LocalTtsProfile.logReferenceStatus();
                 providersInitialized = true;
             } catch (RuntimeException failure) {
                 // Allow the next boot phase to retry if a provider was still
@@ -840,15 +841,41 @@ public class SpeechService {
                 boolean breezeCacheHit = BreezeSpeechService.isCached(text, key, style, pitch, langCode);
                 boolean warmupComplete = Settings.isBreezeDynamicPrimary()
                         && BreezeSpeechService.isWarmupComplete();
-                if ((breezeCacheHit || warmupComplete)
-                        && ReportSpeechPolicy.useBreeze(key, breezeCacheHit, Settings.isBreezeReportSynthesisEnabled())) {
+                boolean reportPolicyAllows = ReportSpeechPolicy.useBreeze(
+                        key, breezeCacheHit, Settings.isBreezeReportSynthesisEnabled());
+                if (!breezeCacheHit && !warmupComplete) {
+                    System.out.println("[Breeze TTS] Skipped reason=warmup-incomplete key=" + safeSpeechLogKey(key));
+                } else if (!reportPolicyAllows) {
+                    System.out.println("[Breeze TTS] Skipped reason=report-synthesis-disabled key=" + safeSpeechLogKey(key));
+                } else {
                     breezeSuccess = BreezeSpeechService.speak(text, key, style, pitch, langCode);
                     if (breezeSuccess) {
                         deliveryProvider = "breeze";
                         System.out.println(breezeCacheHit
                                 ? "[Breeze TTS] Cached line selected before Azure."
                                 : "[Breeze TTS] Warm-up threshold reached; generated line selected before Azure.");
+                    } else {
+                        System.out.println("[Breeze TTS] Attempt failed; continuing fallback chain key="
+                                + safeSpeechLogKey(key));
                     }
+                }
+            } else if (!BreezeSpeechService.isAvailable()) {
+                System.out.println("[Breeze TTS] Skipped reason=unavailable key=" + safeSpeechLogKey(key));
+            } else if (!breezeEligible) {
+                System.out.println("[Breeze TTS] Skipped reason=not-eligible key=" + safeSpeechLogKey(key));
+            }
+
+            // A local voice is the only fallback that avoids consuming a
+            // second hosted quota. This is enabled for the owner profile by
+            // default, but remains opt-in for public builds.
+            if (!localSuccess && !breezeSuccess && Settings.isLocalTtsFallbackBeforeAzure()
+                    && !ReportSpeechPolicy.isReportKey(key)) {
+                localSuccess = speakWithLocalSapi(text, langCode, taskGeneration);
+                if (localSuccess) {
+                    deliveryProvider = "sapi-local";
+                    System.out.println("[Local TTS] Selected before Azure after Breeze was unavailable.");
+                } else {
+                    System.out.println("[Local TTS] Unavailable; continuing to Azure.");
                 }
             }
 
@@ -979,7 +1006,7 @@ public class SpeechService {
                     + "Add-Type -AssemblyName System.Speech; "
                     + "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
                     + "$s.SetOutputToWaveFile('" + safeWavPath + "'); "
-                    + "try { $s.SelectVoice('" + escapePowerShellSingleQuoted(Settings.getLocalTtsVoiceName()) + "'); } catch { return } "
+                    + "try { $s.SelectVoice('" + escapePowerShellSingleQuoted(Settings.getLocalTtsVoiceName()) + "'); } catch { exit 12 } "
                     + "$s.Rate = " + Settings.getLocalTtsRate() + "; "
                     + "$s.SpeakSsml('" + safeSsml + "'); $s.Dispose();";
             String encoded = Base64.getEncoder().encodeToString(psScript.getBytes(StandardCharsets.UTF_16LE));
@@ -991,6 +1018,13 @@ public class SpeechService {
             activeProcess.set(process);
             boolean finished = process.waitFor(Math.max(15, Math.min(90, (estimateSpeechDuration(text) / 1000) + 10)), TimeUnit.SECONDS);
             if (!finished || process.exitValue() != 0 || taskGeneration != speechGeneration.get()) {
+                if (finished && process.exitValue() == 12) {
+                    System.out.println("[Local TTS] Voice unavailable name="
+                            + Settings.getLocalTtsVoiceName());
+                } else if (!finished) {
+                    System.out.println("[Local TTS] Failed reason=timeout name="
+                            + Settings.getLocalTtsVoiceName());
+                }
                 if (process.isAlive()) process.destroyForcibly();
                 return false;
             }
