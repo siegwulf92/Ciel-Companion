@@ -27,6 +27,22 @@ public class FinanceScheduleStateRegression {
                 "failed attempt did not persist attempt timestamp");
         check("1".equals(state.getProperty("DAILY_BRIEFING.failures")),
                 "failed attempt did not increment failures");
+
+        var sourceCheck = service.getDeclaredMethod("rootBriefingSourceMatches", Path.class, Path.class);
+        sourceCheck.setAccessible(true);
+        Path finance = Files.createDirectory(temp.resolve("Ciel")).resolve("finance");
+        Files.createDirectories(finance);
+        Path portfolio = finance.resolve("portfolio.csv");
+        Files.writeString(portfolio, "symbol,total\\nAAA,10\\n");
+        String hash = java.util.HexFormat.of().formatHex(
+                java.security.MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(portfolio)));
+        Path briefing = finance.resolve("Latest_Financial_Briefing.md");
+        Files.writeString(briefing, "Portfolio SHA-256: **" + hash + "**\\n");
+        check((Boolean) sourceCheck.invoke(null, briefing, portfolio),
+                "matching portfolio hash was rejected");
+        Files.writeString(portfolio, "symbol,total\\nAAA,11\\n");
+        check(!(Boolean) sourceCheck.invoke(null, briefing, portfolio),
+                "replaced portfolio with stale briefing hash was accepted");
         System.out.println("Finance deferred-attempt backoff regression passed.");
     }
 }
