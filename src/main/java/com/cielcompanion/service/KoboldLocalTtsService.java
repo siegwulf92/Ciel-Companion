@@ -10,6 +10,7 @@ import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import com.cielcompanion.util.ProjectPaths;
 import java.util.UUID;
 
 /** Optional loopback-only Qwen3-TTS adapter served by KoboldCpp. */
@@ -76,7 +77,18 @@ public final class KoboldLocalTtsService {
     }
 
     private static Path referenceFile() {
-        return Path.of(System.getProperty("user.home", ""), "Music", Settings.getLocalTtsReferenceFileName());
+        String configured = Settings.getLocalTtsReferenceDirectory();
+        Path directory = Path.of(configured == null || configured.isBlank() ? "Music" : configured);
+        if (!directory.isAbsolute()) {
+            // Keep the owner default in the user's Music folder while allowing
+            // an explicitly configured isolated lab directory on either PC.
+            if ("Music".equalsIgnoreCase(configured)) {
+                directory = Path.of(System.getProperty("user.home", ""), "Music");
+            } else {
+                directory = ProjectPaths.root().resolve(directory).normalize();
+            }
+        }
+        return directory.resolve(Settings.getLocalTtsReferenceFileName()).normalize();
     }
 
     private static byte[] readAll(InputStream input) throws Exception {
