@@ -111,8 +111,13 @@ public class FinanceService {
             if (job == FinanceSchedulePolicy.Job.DAILY_BRIEFING && success > 0) {
                 Path portfolio = Paths.get(System.getProperty("user.dir"), "Ciel", "finance", "portfolio.csv");
                 try {
-                    if (Files.exists(portfolio) && Files.getLastModifiedTime(portfolio).toMillis() > freshnessBaseline) {
-                        System.out.println("[Finance Schedule] portfolio.csv changed after the last briefing; scheduling a refreshed market-day run.");
+                    Path briefing = Paths.get(System.getProperty("user.dir"), "Ciel", "finance", "Latest_Financial_Briefing.md");
+                    boolean sourceChanged = Files.exists(portfolio)
+                            && Files.getLastModifiedTime(portfolio).toMillis() > freshnessBaseline;
+                    boolean sourceHashMismatch = Files.isRegularFile(portfolio)
+                            && !rootBriefingSourceMatches(briefing, portfolio);
+                    if (sourceChanged || sourceHashMismatch) {
+                        System.out.println("[Finance Schedule] portfolio source changed or its embedded hash no longer matches; scheduling a refreshed market-day run.");
                         success = 0;
                     }
                 } catch (java.io.IOException ignored) {
@@ -334,6 +339,23 @@ public class FinanceService {
                 .compile("\\b([1-9][0-9]*)/[0-9]+\\s+priced holding rows refreshed\\b")
                 .matcher(normalized);
         return refreshed.find();
+    }
+
+    /** Detect a restored/replaced ledger even when its filesystem mtime is older. */
+    private static boolean rootBriefingSourceMatches(Path briefing, Path portfolio) {
+        if (!Files.isRegularFile(briefing) || !Files.isRegularFile(portfolio)) return false;
+        try {
+            String current = Files.readString(briefing);
+            Matcher hashMatcher = Pattern.compile("Portfolio SHA-256: \\*\\*(.*?)\\*\\*",
+                    Pattern.CASE_INSENSITIVE | Pattern.DOTALL).matcher(current);
+            if (!hashMatcher.find()) return false;
+            String currentHash = java.util.HexFormat.of().formatHex(
+                    java.security.MessageDigest.getInstance("SHA-256")
+                            .digest(Files.readAllBytes(portfolio)));
+            return hashMatcher.group(1).trim().equalsIgnoreCase(currentHash);
+        } catch (Exception ignored) {
+            return false;
+        }
     }
 
     /** Validate the narrow deterministic fallback emitted by ciel_finance.py. */
