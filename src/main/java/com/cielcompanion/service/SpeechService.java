@@ -827,10 +827,28 @@ public class SpeechService {
             boolean breezeSuccess = false;
             boolean localSuccess = false;
             String deliveryProvider = "none";
+            boolean qwenLocalAttempted = false;
+            // Qwen/Kobold is an explicit opt-in provider. Keep the existing
+            // "local" provider mapped to Windows SAPI for compatibility.
+            boolean qwenLocalPrimary = "qwen-local".equalsIgnoreCase(
+                    Settings.getTtsPrimaryProvider());
+            if (qwenLocalPrimary) {
+                qwenLocalAttempted = true;
+                if (KoboldLocalTtsService.isConfigured()) {
+                    localSuccess = KoboldLocalTtsService.speak(text);
+                    if (localSuccess) {
+                        deliveryProvider = "qwen-local";
+                    } else {
+                        System.out.println("[Local Qwen TTS] Primary render failed; continuing fallback chain.");
+                    }
+                } else {
+                    System.out.println("[Local Qwen TTS] Primary skipped reason=not-configured; continuing fallback chain.");
+                }
+            }
             // A user-selected local profile is tried first and does not spend
             // Breeze/Azure credits.  If Windows cannot provide that voice,
             // the normal hosted fallback chain remains available.
-            if ("local".equalsIgnoreCase(Settings.getTtsPrimaryProvider())) {
+            if (!localSuccess && "local".equalsIgnoreCase(Settings.getTtsPrimaryProvider())) {
                 localSuccess = speakWithLocalSapi(text, langCode, taskGeneration);
                 if (localSuccess) deliveryProvider = "sapi-local";
             }
@@ -868,7 +886,7 @@ public class SpeechService {
             // A local voice is the only fallback that avoids consuming a
             // second hosted quota. This is enabled for the owner profile by
             // default, but remains opt-in for public builds.
-            if (!localSuccess && !breezeSuccess && Settings.isLocalTtsFallbackBeforeAzure()
+            if (!localSuccess && !breezeSuccess && !qwenLocalAttempted && Settings.isLocalTtsFallbackBeforeAzure()
                     && !ReportSpeechPolicy.isReportKey(key)) {
                 if (KoboldLocalTtsService.isConfigured()) {
                     localSuccess = KoboldLocalTtsService.speak(text);
