@@ -279,7 +279,21 @@ public class FinanceService {
                     Path directory = Paths.get(System.getProperty("user.dir"), "Ciel", "finance");
                     Files.createDirectories(directory);
                     Path target = directory.resolve(success ? "Latest_Portfolio_News_Watch.md" : "Portfolio_News_Last_Attempt.md");
-                    writeAtomically(target, result == null ? "Weekday news watch unavailable: " + error : result);
+                    String report = result == null ? "Weekday news watch unavailable: "
+                            + (error == null ? "no model response." : error.toString()) : result.trim();
+                    if (!success) {
+                        // Keep failed attempts reviewable without allowing a raw
+                        // error prefix to create a malformed Markdown artifact.
+                        int embeddedHeading = report.indexOf("\n# Portfolio News Watch Attempt");
+                        String detail = embeddedHeading > 0 ? report.substring(0, embeddedHeading).trim() : report;
+                        report = "# Portfolio News Watch Attempt\n\n"
+                                + "## Status\n\n" + detail + "\n\n"
+                                + "## Evidence handling\n\n"
+                                + "The generated model review was unavailable or failed evidence validation. "
+                                + "Dated discovery headlines remain unverified leads. Prior successful news watch output, "
+                                + "raw ledgers, and finance reports were preserved. No trades were placed.\n";
+                    }
+                    writeAtomically(target, report);
                     if (success && (result.contains(": REVIEW_BUY") || result.contains(": REVIEW_SELL"))) {
                         CielController.noteMajorBackgroundActivity("I found portfolio news that warrants review");
                         SpeechService.speakPreformatted("[Focused] I found new portfolio news worth reviewing. Please check the news watch before making any trade.", "finance.news.review", false, false);
