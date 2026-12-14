@@ -450,7 +450,7 @@ public class SpeechService {
                 return;
             }
 
-            boolean isGreeting = key != null && (key.startsWith("boot_greeting") || key.startsWith("login_greeting") || key.startsWith("warm_login"));
+            boolean isGreeting = isGreetingKey(key);
 
             if (!isGreeting && ShortTermMemoryService.getMemory().isInGamingSession() && !ShortTermMemoryService.getMemory().isInPrivilegedMode()) {
                 boolean isGameLaunch = "game_launch".equals(key);
@@ -664,6 +664,14 @@ public class SpeechService {
         return text != null && text.matches("(?s).*[ぁ-ゟ一-鿿].*");
     }
 
+    /** Warm-return greetings must not depend on the startup phonokana router. */
+    private static boolean isGreetingKey(String key) {
+        return key != null && (key.startsWith("boot_greeting")
+                || key.startsWith("login_greeting")
+                || key.startsWith("warm_login")
+                || key.startsWith("warm_boot_return"));
+    }
+
     private static boolean containsPhoneticJapaneseScript(String text) {
         return text != null && text.matches("(?s).*[ァ-ヺ].*");
     }
@@ -744,9 +752,7 @@ public class SpeechService {
                         String langCode = CielVoiceManager.getActiveLanguageCode();
 
                         boolean needsLanguageConversion = false;
-                        boolean requiresPhonokana = !lineKey.startsWith("boot_greeting")
-                                && !lineKey.startsWith("login_greeting")
-                                && !lineKey.startsWith("warm_login")
+                        boolean requiresPhonokana = !isGreetingKey(lineKey)
                                 && langCode.equals("ja-JP")
                                 && Pattern.compile("[a-zA-Z]").matcher(textToSpeak).find();
                         String cacheKey = requiresPhonokana && !AzureSpeechService.isDynamicKey(lineKey)
@@ -770,8 +776,7 @@ public class SpeechService {
                                     continue;
                                 }
                                 textToSpeak = converted;
-                            } else if (!lineKey.startsWith("boot_greeting") && !lineKey.startsWith("login_greeting")
-                                    && !lineKey.startsWith("warm_login") && CielVoiceManager.isLanguageLocked()) {
+                            } else if (!isGreetingKey(lineKey) && CielVoiceManager.isLanguageLocked()) {
                                 textToSpeak = TranslationService.toJapanese(textToSpeak);
                             }
                         }
