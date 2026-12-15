@@ -38,6 +38,12 @@ public class Settings {
     private static String LOCAL_TTS_REFERENCE_DIRECTORY;
     private static String LOCAL_TTS_KOBOLD_ENDPOINT;
     private static boolean LOCAL_TTS_KOBOLD_ENABLED;
+    private static String LOCAL_TTS_KOBOLD_RUNNER;
+    private static String LOCAL_TTS_KOBOLD_MODEL;
+    private static String LOCAL_TTS_KOBOLD_DIRECTORY;
+    private static String LOCAL_TTS_KOBOLD_RUNNER_SHA256;
+    private static String LOCAL_TTS_KOBOLD_MODEL_SHA256;
+    private static String LOCAL_TTS_REFERENCE_SHA256;
     private static int LOCAL_TTS_RATE;
     private static boolean LOCAL_TTS_FALLBACK_BEFORE_AZURE;
 
@@ -349,6 +355,12 @@ public class Settings {
                     "ciel.localTts.referenceDirectory", "Music").trim();
             LOCAL_TTS_KOBOLD_ENDPOINT = props.getProperty("ciel.localTts.koboldEndpoint", "").trim();
             LOCAL_TTS_KOBOLD_ENABLED = Boolean.parseBoolean(props.getProperty("ciel.localTts.koboldEnabled", "false"));
+            LOCAL_TTS_KOBOLD_RUNNER = props.getProperty("ciel.localTts.koboldRunner", "").trim();
+            LOCAL_TTS_KOBOLD_MODEL = props.getProperty("ciel.localTts.koboldModel", "").trim();
+            LOCAL_TTS_KOBOLD_DIRECTORY = props.getProperty("ciel.localTts.koboldDirectory", "").trim();
+            LOCAL_TTS_KOBOLD_RUNNER_SHA256 = props.getProperty("ciel.localTts.koboldRunnerSha256", "").trim();
+            LOCAL_TTS_KOBOLD_MODEL_SHA256 = props.getProperty("ciel.localTts.koboldModelSha256", "").trim();
+            LOCAL_TTS_REFERENCE_SHA256 = props.getProperty("ciel.localTts.referenceSha256", "").trim();
             LOCAL_TTS_RATE = (int) parseLong(props.getProperty("ciel.localTts.rate", "0"), 0L, -10L, 10L);
             LOCAL_TTS_FALLBACK_BEFORE_AZURE = Boolean.parseBoolean(props.getProperty(
                     "ciel.localTts.fallbackBeforeAzure", Boolean.toString(!RuntimeProfile.isPublicBuild())));
@@ -445,6 +457,9 @@ public class Settings {
         if (profileStamp == profileLastModified && secretsStamp == secretsLastModified) return false;
         initialize();
         BreezeSpeechService.reloadConfiguration();
+        if (!LOCAL_TTS_KOBOLD_ENABLED || !"qwen-local".equalsIgnoreCase(TTS_PRIMARY_PROVIDER)) {
+            KoboldLocalTtsManager.shutdown();
+        }
         System.out.println("Ciel Debug: External settings changed; live configuration reloaded.");
         return true;
     }
@@ -487,6 +502,12 @@ public class Settings {
     public static String getLocalTtsReferenceDirectory() { return LOCAL_TTS_REFERENCE_DIRECTORY; }
     public static String getLocalTtsKoboldEndpoint() { return LOCAL_TTS_KOBOLD_ENDPOINT; }
     public static boolean isLocalTtsKoboldEnabled() { return LOCAL_TTS_KOBOLD_ENABLED; }
+    public static String getLocalTtsKoboldRunner() { return LOCAL_TTS_KOBOLD_RUNNER; }
+    public static String getLocalTtsKoboldModel() { return LOCAL_TTS_KOBOLD_MODEL; }
+    public static String getLocalTtsKoboldDirectory() { return LOCAL_TTS_KOBOLD_DIRECTORY; }
+    public static String getLocalTtsKoboldRunnerSha256() { return LOCAL_TTS_KOBOLD_RUNNER_SHA256; }
+    public static String getLocalTtsKoboldModelSha256() { return LOCAL_TTS_KOBOLD_MODEL_SHA256; }
+    public static String getLocalTtsReferenceSha256() { return LOCAL_TTS_REFERENCE_SHA256; }
     public static int getLocalTtsRate() { return LOCAL_TTS_RATE; }
     public static boolean isLocalTtsFallbackBeforeAzure() { return LOCAL_TTS_FALLBACK_BEFORE_AZURE; }
     public static String getVoiceLanguageCode() { return VOICE_LANGUAGE_CODE; }

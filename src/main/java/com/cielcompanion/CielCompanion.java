@@ -226,6 +226,7 @@ public class CielCompanion {
             if (routerWatchdog != null) routerWatchdog.shutdownNow();
             ApcUpsService.stop();
             SpeechService.cleanup();
+            com.cielcompanion.service.KoboldLocalTtsManager.shutdown();
             
             System.out.println("Ciel Debug: Initiating graceful Swarm shutdown (VRAM Purge)...");
             killJarvis();

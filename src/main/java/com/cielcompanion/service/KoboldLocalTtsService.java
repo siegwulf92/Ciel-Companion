@@ -31,6 +31,10 @@ public final class KoboldLocalTtsService {
 
     public static boolean speak(String text) {
         if (!isConfigured() || text == null || text.isBlank()) return false;
+        if (!KoboldLocalTtsManager.requestReady()) {
+            System.out.println("[Local Qwen TTS] skipped reason=runner-not-ready");
+            return false;
+        }
         HttpURLConnection connection = null;
         Path wav = null;
         try {

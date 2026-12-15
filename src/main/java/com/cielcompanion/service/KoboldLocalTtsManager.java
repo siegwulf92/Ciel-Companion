@@ -1,0 +1,320 @@
+package com.cielcompanion.service;
+
+import com.cielcompanion.util.ProjectPaths;
+
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.HashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+/**
+ * Owns the optional Qwen/Kobold helper lifecycle.  It is deliberately opt-in:
+ * an invalid profile, missing model, unknown GPU headroom, non-loopback endpoint
+ * or failed readiness probe leaves the normal hosted fallback untouched.
+ */
+public final class KoboldLocalTtsManager {
+    interface ProcessHandleLike {
+        boolean isAlive();
+        void destroy();
+    }
+
+    interface ProcessLauncher {
+        ProcessHandleLike launch(List<String> command, Path workingDirectory) throws Exception;
+    }
+
+    interface ReadinessProbe {
+        boolean ready(URI endpoint);
+    }
+
+    interface GpuGuard {
+        boolean admits();
+    }
+
+    private static final Object LOCK = new Object();
+    private static final ExecutorService STARTER = Executors.newSingleThreadExecutor(r -> {
+        Thread thread = new Thread(r, "ciel-qwen-runner-manager");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private static final long RETRY_MIN_NANOS = Duration.ofSeconds(5).toNanos();
+    private static final long RETRY_MAX_NANOS = Duration.ofMinutes(1).toNanos();
+    private static final long READY_TIMEOUT_MILLIS = 30_000L;
+    private static ProcessHandleLike managedProcess;
+    private static long nextAttemptNanos;
+    private static long retryNanos = RETRY_MIN_NANOS;
+    private static boolean startInFlight;
+    private static final Map<Path, FileStamp> verifiedFiles = new HashMap<>();
+
+    private record FileStamp(long size, long modified, String hash) {}
+
+    private KoboldLocalTtsManager() {}
+
+    /** Starts or reattaches the configured helper without creating duplicates. */
+    public static boolean ensureReady() {
+        Config config = Config.fromSettings();
+        if (config == null) return false;
+        synchronized (LOCK) {
+            if (managedProcess != null && !managedProcess.isAlive()) managedProcess = null;
+            if (config.probe.ready(config.endpoint)) {
+                retryNanos = RETRY_MIN_NANOS;
+                return true;
+            }
+            long now = System.nanoTime();
+            if (now < nextAttemptNanos || !config.gpu.admits()) return false;
+            if (managedProcess != null && managedProcess.isAlive()) return false;
+            try {
+                managedProcess = config.launcher.launch(config.command(), config.directory);
+                long deadline = System.currentTimeMillis() + READY_TIMEOUT_MILLIS;
+                while (System.currentTimeMillis() < deadline) {
+                    if (config.probe.ready(config.endpoint)) {
+                        retryNanos = RETRY_MIN_NANOS;
+                        nextAttemptNanos = 0L;
+                        return true;
+                    }
+                    if (managedProcess == null || !managedProcess.isAlive()) break;
+                    Thread.sleep(250L);
+                }
+            } catch (Exception ignored) {
+                // The caller owns provider fallback; never turn a helper fault
+                // into a speech failure or a visible retry loop.
+            }
+            if (managedProcess != null && managedProcess.isAlive()) managedProcess.destroy();
+            managedProcess = null;
+            nextAttemptNanos = System.nanoTime() + retryNanos;
+            retryNanos = Math.min(RETRY_MAX_NANOS, retryNanos * 2L);
+            return false;
+        }
+    }
+
+    /** Non-blocking speech-path entry point; cold start and crash recovery run off the speech executor. */
+    public static boolean requestReady() {
+        Config config = Config.fromSettings();
+        if (config == null) {
+            shutdown();
+            return false;
+        }
+        synchronized (LOCK) {
+            if (managedProcess != null && managedProcess.isAlive() && config.probe.ready(config.endpoint)) return true;
+            // A healthy endpoint that we did not launch is never trusted: it
+            // may be another model or another user's service on this port.
+            if (config.probe.ready(config.endpoint) || startInFlight || System.nanoTime() < nextAttemptNanos) return false;
+            startInFlight = true;
+        }
+        STARTER.execute(() -> {
+            try { ensureReady(); }
+            finally { synchronized (LOCK) { startInFlight = false; } }
+        });
+        return false;
+    }
+
+    /** Stops only a process this manager launched; never touches an unowned listener. */
+    public static void shutdown() {
+        synchronized (LOCK) {
+            if (managedProcess != null && managedProcess.isAlive()) managedProcess.destroy();
+            managedProcess = null;
+            startInFlight = false;
+        }
+    }
+
+    static boolean validLoopbackEndpoint(URI endpoint) {
+        if (endpoint == null || !"http".equalsIgnoreCase(endpoint.getScheme())) return false;
+        String host = endpoint.getHost();
+        return ("127.0.0.1".equals(host) || "localhost".equalsIgnoreCase(host)
+                || "::1".equals(host)) && endpoint.getPort() >= 1 && endpoint.getPort() <= 65535;
+    }
+
+    static List<String> commandFor(Path runner, Path model, URI endpoint) {
+        return commandFor(runner, model, model.getParent(), endpoint);
+    }
+
+    static List<String> commandFor(Path runner, Path model, Path directory, URI endpoint) {
+        return List.of(runner.toString(), "--cli", "--skiplauncher", "--host", endpoint.getHost(),
+                "--port", Integer.toString(endpoint.getPort()), "--ttsmodel", model.toString(),
+                "--ttsdir", directory.toString(), "--ttsgpu");
+    }
+
+    static boolean probeForTests(URI endpoint) {
+        return new HttpProbe().ready(endpoint);
+    }
+
+    static void resetForTests() {
+        synchronized (LOCK) {
+            managedProcess = null;
+            nextAttemptNanos = 0L;
+            retryNanos = RETRY_MIN_NANOS;
+            startInFlight = false;
+            verifiedFiles.clear();
+        }
+    }
+
+    private static final class Config {
+        final URI endpoint;
+        final Path runner;
+        final Path model;
+        final Path directory;
+        final ProcessLauncher launcher;
+        final ReadinessProbe probe;
+        final GpuGuard gpu;
+
+        Config(URI endpoint, Path runner, Path model, Path directory,
+               ProcessLauncher launcher, ReadinessProbe probe, GpuGuard gpu) {
+            this.endpoint = endpoint;
+            this.runner = runner;
+            this.model = model;
+            this.directory = directory;
+            this.launcher = launcher;
+            this.probe = probe;
+            this.gpu = gpu;
+        }
+
+        static Config fromSettings() {
+            if (!Settings.isLocalTtsKoboldEnabled()
+                    || !"qwen-local".equalsIgnoreCase(Settings.getTtsPrimaryProvider())) return null;
+            try {
+                URI endpoint = URI.create(Settings.getLocalTtsKoboldEndpoint());
+                if (!validLoopbackEndpoint(endpoint)) return null;
+                Path root = ProjectPaths.root();
+                if (Settings.getLocalTtsKoboldRunner().isBlank()
+                        || Settings.getLocalTtsKoboldModel().isBlank()
+                        || Settings.getLocalTtsKoboldDirectory().isBlank()
+                        || Settings.getLocalTtsKoboldRunnerSha256().isBlank()
+                        || Settings.getLocalTtsKoboldModelSha256().isBlank()
+                        || Settings.getLocalTtsReferenceSha256().isBlank()) return null;
+                Path runner = configuredPath(Settings.getLocalTtsKoboldRunner(), root);
+                Path model = configuredPath(Settings.getLocalTtsKoboldModel(), root);
+                Path directory = configuredPath(Settings.getLocalTtsKoboldDirectory(), root);
+                if (!Files.isRegularFile(runner) || !Files.isRegularFile(model)
+                        || directory == null || !Files.isDirectory(directory)
+                        || !hashMatches(runner, Settings.getLocalTtsKoboldRunnerSha256())
+                        || !hashMatches(model, Settings.getLocalTtsKoboldModelSha256())) return null;
+                Path reference = referenceFile();
+                if (!Files.isRegularFile(reference) || !hashMatches(reference, Settings.getLocalTtsReferenceSha256())) return null;
+                return new Config(endpoint, runner, model, directory, new DefaultLauncher(),
+                        new HttpProbe(), new NvidiaGuard());
+            } catch (Exception ignored) {
+                return null;
+            }
+        }
+
+        List<String> command() { return commandFor(runner, model, directory, endpoint); }
+
+        private static Path referenceFile() {
+            String configured = Settings.getLocalTtsReferenceDirectory();
+            Path directory = Path.of(configured == null || configured.isBlank() ? "Music" : configured);
+            if (!directory.isAbsolute()) {
+                directory = "Music".equalsIgnoreCase(configured)
+                        ? Path.of(System.getProperty("user.home", ""), "Music")
+                        : ProjectPaths.root().resolve(directory).normalize();
+            }
+            return directory.resolve(Settings.getLocalTtsReferenceFileName()).normalize();
+        }
+
+        private static boolean hashMatches(Path path, String expected) {
+            try {
+                long size = Files.size(path);
+                long modified = Files.getLastModifiedTime(path).toMillis();
+                synchronized (LOCK) {
+                    FileStamp cached = verifiedFiles.get(path);
+                    if (cached == null || cached.size != size || cached.modified != modified) {
+                        byte[] digest = MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(path));
+                        StringBuilder actual = new StringBuilder();
+                        for (byte value : digest) actual.append(String.format(Locale.ROOT, "%02x", value));
+                        cached = new FileStamp(size, modified, actual.toString());
+                        verifiedFiles.put(path, cached);
+                    }
+                    return cached.hash.equalsIgnoreCase(expected.trim());
+                }
+            } catch (Exception ignored) { return false; }
+        }
+
+
+        private static Path configuredPath(String value, Path fallback) {
+            if (value == null || value.isBlank()) return fallback;
+            Path path = Path.of(value);
+            return path.isAbsolute() ? path.normalize() : ProjectPaths.root().resolve(path).normalize();
+        }
+    }
+
+    private static final class HttpProbe implements ReadinessProbe {
+        @Override public boolean ready(URI endpoint) {
+            HttpURLConnection connection = null;
+            try {
+                URI probe = URI.create(endpoint.toString().replaceAll("/+$", "") + "/api/extra/version");
+                connection = (HttpURLConnection) probe.toURL().openConnection();
+                connection.setConnectTimeout(700);
+                connection.setReadTimeout(1_200);
+                connection.setRequestMethod("GET");
+                connection.setInstanceFollowRedirects(false);
+                int status = connection.getResponseCode();
+                return status >= 200 && status < 300;
+            } catch (Exception ignored) {
+                return false;
+            } finally {
+                if (connection != null) connection.disconnect();
+            }
+        }
+    }
+
+    private static final class NvidiaGuard implements GpuGuard {
+        @Override public boolean admits() {
+            try {
+                Process p = new ProcessBuilder("nvidia-smi", "--query-gpu=memory.used,memory.total",
+                        "--format=csv,noheader,nounits").redirectErrorStream(true).start();
+                if (!p.waitFor(3, TimeUnit.SECONDS)) { p.destroyForcibly(); return false; }
+                if (p.exitValue() != 0) return false;
+                String line = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8)
+                        .lines().findFirst().orElse("");
+                String[] values = line.split(",");
+                if (values.length < 2) return false;
+                double used = Double.parseDouble(values[0].trim());
+                double total = Double.parseDouble(values[1].trim());
+                return total > 0 && used / total < 0.95;
+            } catch (Exception ignored) {
+                return false;
+            }
+        }
+    }
+
+    private static final class DefaultLauncher implements ProcessLauncher {
+        @Override public ProcessHandleLike launch(List<String> command, Path workingDirectory) throws Exception {
+            if (System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win")) {
+                String pythonw = ProjectPaths.pythonBackgroundExecutable();
+                if (!pythonw.toLowerCase(Locale.ROOT).endsWith("pythonw.exe")) {
+                    throw new IllegalStateException("windowless-pythonw-unavailable");
+                }
+                String script = "import subprocess,sys; p=subprocess.Popen(sys.argv[2:],cwd=sys.argv[1]," 
+                        + "creationflags=0x08000000,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL); print(p.pid,flush=True)";
+                List<String> wrapped = new ArrayList<>();
+                wrapped.add(pythonw); wrapped.add("-c"); wrapped.add(script);
+                wrapped.add(workingDirectory.toString()); wrapped.addAll(command);
+                Process bootstrap = new ProcessBuilder(wrapped).redirectError(ProcessBuilder.Redirect.DISCARD).start();
+                if (!bootstrap.waitFor(5, TimeUnit.SECONDS)) { bootstrap.destroyForcibly(); throw new IllegalStateException("hidden-launch-timeout"); }
+                String output = new String(bootstrap.getInputStream().readAllBytes(), StandardCharsets.UTF_8).trim();
+                if (output.isBlank()) throw new IllegalStateException("hidden-launch-no-pid");
+                long pid = Long.parseLong(output.lines().findFirst().orElseThrow());
+                return new Handle(ProcessHandle.of(pid).orElseThrow());
+            }
+            Process process = new ProcessBuilder(command).directory(workingDirectory.toFile())
+                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                    .redirectError(ProcessBuilder.Redirect.DISCARD).start();
+            return new Handle(process.toHandle());
+        }
+    }
+
+    private record Handle(ProcessHandle process) implements ProcessHandleLike {
+        @Override public boolean isAlive() { return process.isAlive(); }
+        @Override public void destroy() { process.destroy(); }
+    }
+}

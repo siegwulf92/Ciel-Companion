@@ -860,7 +860,7 @@ public class SpeechService {
             // Once a Breeze file exists, it is the preferred local voice. A
             // miss does not spend credits or delay speech: Azure supplies the
             // line immediately and queues a one-time Breeze prefetch below.
-            if (!localSuccess && BreezeSpeechService.isAvailable() && breezeEligible) {
+            if (!qwenLocalPrimary && !localSuccess && BreezeSpeechService.isAvailable() && breezeEligible) {
                 boolean breezeCacheHit = BreezeSpeechService.isCached(text, key, style, pitch, langCode);
                 boolean warmupComplete = Settings.isBreezeDynamicPrimary()
                         && BreezeSpeechService.isWarmupComplete();
@@ -882,6 +882,8 @@ public class SpeechService {
                                 + safeSpeechLogKey(key));
                     }
                 }
+            } else if (qwenLocalPrimary) {
+                System.out.println("[Breeze TTS] Skipped reason=qwen-primary");
             } else if (!BreezeSpeechService.isAvailable()) {
                 System.out.println("[Breeze TTS] Skipped reason=unavailable key=" + safeSpeechLogKey(key));
             } else if (!breezeEligible) {
@@ -900,7 +902,7 @@ public class SpeechService {
                     }
                 }
             }
-            if (!localSuccess && !breezeSuccess && Settings.isLocalTtsFallbackBeforeAzure()
+            if (!qwenLocalPrimary && !localSuccess && !breezeSuccess && Settings.isLocalTtsFallbackBeforeAzure()
                     && !ReportSpeechPolicy.isReportKey(key)) {
                 localSuccess = speakWithLocalSapi(text, langCode, taskGeneration);
                 if (localSuccess) {
@@ -917,7 +919,7 @@ public class SpeechService {
                 if (azureSuccess) {
                     deliveryProvider = "azure";
                     System.out.println("Ciel Debug: Azure Speech successful (Key: " + (key != null ? key : "Dynamic") + ", Style: " + style + ")");
-                    if (!isNonPrefetchableSpeechKey(key)) {
+                    if (!qwenLocalPrimary && !isNonPrefetchableSpeechKey(key)) {
                         queueBreezePrefetch(text, key, style, pitch, langCode);
                     }
                 } else {
@@ -929,7 +931,7 @@ public class SpeechService {
 
             // If both the Breeze cache and Azure are unavailable, a direct
             // Breeze request is still the last hosted-provider fallback.
-            if (!breezeSuccess && !azureSuccess && gameLaunchWindowOpen()
+            if (!qwenLocalPrimary && !breezeSuccess && !azureSuccess && gameLaunchWindowOpen()
                     && BreezeSpeechService.isAvailable() && breezeEligible
                     && ReportSpeechPolicy.maySynthesize(key, Settings.isBreezeReportSynthesisEnabled())) {
                 breezeSuccess = BreezeSpeechService.speak(text, key, style, pitch, langCode);
