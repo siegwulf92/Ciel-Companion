@@ -40,6 +40,7 @@ public final class KoboldLocalTtsManager {
 
     interface GpuGuard {
         boolean admits();
+        default boolean useGpu() { return true; }
     }
 
     private static final Object LOCK = new Object();
@@ -151,9 +152,15 @@ public final class KoboldLocalTtsManager {
     }
 
     static List<String> commandFor(Path runner, Path model, Path directory, URI endpoint) {
-        return List.of(runner.toString(), "--cli", "--skiplauncher", "--host", endpoint.getHost(),
-                "--port", Integer.toString(endpoint.getPort()), "--ttsmodel", model.toString(),
-                "--ttsdir", directory.toString(), "--ttsgpu");
+        return commandFor(runner, model, directory, endpoint, true);
+    }
+
+    static List<String> commandFor(Path runner, Path model, Path directory, URI endpoint, boolean useGpu) {
+        List<String> command = new ArrayList<>(List.of(runner.toString(), "--cli", "--skiplauncher",
+                "--host", endpoint.getHost(), "--port", Integer.toString(endpoint.getPort()),
+                "--ttsmodel", model.toString(), "--ttsdir", directory.toString()));
+        if (useGpu) command.add("--ttsgpu");
+        return List.copyOf(command);
     }
 
     static boolean probeForTests(URI endpoint) {
@@ -219,17 +226,10 @@ public final class KoboldLocalTtsManager {
             }
         }
 
-        List<String> command() { return commandFor(runner, model, directory, endpoint); }
+        List<String> command() { return commandFor(runner, model, directory, endpoint, gpu.useGpu()); }
 
         private static Path referenceFile() {
-            String configured = Settings.getLocalTtsReferenceDirectory();
-            Path directory = Path.of(configured == null || configured.isBlank() ? "Music" : configured);
-            if (!directory.isAbsolute()) {
-                directory = "Music".equalsIgnoreCase(configured)
-                        ? Path.of(System.getProperty("user.home", ""), "Music")
-                        : ProjectPaths.root().resolve(directory).normalize();
-            }
-            return directory.resolve(Settings.getLocalTtsReferenceFileName()).normalize();
+            return LocalTtsProfile.resolveReferenceFile(Settings.getLocalTtsReferenceFileName());
         }
 
         private static boolean hashMatches(Path path, String expected) {
@@ -287,23 +287,31 @@ public final class KoboldLocalTtsManager {
     }
 
     private static final class NvidiaGuard implements GpuGuard {
+        private volatile boolean lastUseGpu;
+
         @Override public boolean admits() {
             try {
                 Process p = new ProcessBuilder("nvidia-smi", "--query-gpu=memory.used,memory.total",
                         "--format=csv,noheader,nounits").redirectErrorStream(true).start();
-                if (!p.waitFor(3, TimeUnit.SECONDS)) { p.destroyForcibly(); return false; }
-                if (p.exitValue() != 0) return false;
+                if (!p.waitFor(3, TimeUnit.SECONDS)) { p.destroyForcibly(); lastUseGpu = false; return true; }
+                if (p.exitValue() != 0) { lastUseGpu = false; return true; }
                 String line = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8)
                         .lines().findFirst().orElse("");
                 String[] values = line.split(",");
-                if (values.length < 2) return false;
+                if (values.length < 2) { lastUseGpu = false; return true; }
                 double used = Double.parseDouble(values[0].trim());
                 double total = Double.parseDouble(values[1].trim());
-                return total > 0 && used / total < 0.95;
+                lastUseGpu = total > 0 && used / total < 0.95;
+                return true;
             } catch (Exception ignored) {
-                return false;
+                // Explicit qwen-local may run CPU-only on machines without
+                // NVIDIA tooling; KoboldCpp then uses its normal CPU path.
+                lastUseGpu = false;
+                return true;
             }
         }
+
+        @Override public boolean useGpu() { return lastUseGpu; }
     }
 
     private static final class DefaultLauncher implements ProcessLauncher {

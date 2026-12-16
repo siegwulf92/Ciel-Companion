@@ -34,6 +34,9 @@ public final class KoboldLocalTtsManagerRegression {
                 || joined.contains("0.0.0.0")) {
             throw new AssertionError("runner command was not loopback pinned: " + joined);
         }
+        List<String> cpuCommand = KoboldLocalTtsManager.commandFor(runner, model, model.getParent(),
+                URI.create("http://127.0.0.1:5119"), false);
+        if (cpuCommand.contains("--ttsgpu")) throw new AssertionError("CPU mode still requested GPU");
 
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/api/extra/version", exchange -> {
