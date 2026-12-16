@@ -81,18 +81,7 @@ public final class KoboldLocalTtsService {
     }
 
     private static Path referenceFile() {
-        String configured = Settings.getLocalTtsReferenceDirectory();
-        Path directory = Path.of(configured == null || configured.isBlank() ? "Music" : configured);
-        if (!directory.isAbsolute()) {
-            // Keep the owner default in the user's Music folder while allowing
-            // an explicitly configured isolated lab directory on either PC.
-            if ("Music".equalsIgnoreCase(configured)) {
-                directory = Path.of(System.getProperty("user.home", ""), "Music");
-            } else {
-                directory = ProjectPaths.root().resolve(directory).normalize();
-            }
-        }
-        return directory.resolve(Settings.getLocalTtsReferenceFileName()).normalize();
+        return LocalTtsProfile.resolveReferenceFile(Settings.getLocalTtsReferenceFileName());
     }
 
     private static byte[] readAll(InputStream input) throws Exception {
