@@ -239,9 +239,17 @@ public final class KoboldLocalTtsManager {
                 synchronized (LOCK) {
                     FileStamp cached = verifiedFiles.get(path);
                     if (cached == null || cached.size != size || cached.modified != modified) {
-                        byte[] digest = MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(path));
+                        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+                        try (InputStream input = Files.newInputStream(path)) {
+                            byte[] buffer = new byte[1024 * 1024];
+                            int count;
+                            while ((count = input.read(buffer)) >= 0) {
+                                if (count > 0) digest.update(buffer, 0, count);
+                            }
+                        }
+                        byte[] bytes = digest.digest();
                         StringBuilder actual = new StringBuilder();
-                        for (byte value : digest) actual.append(String.format(Locale.ROOT, "%02x", value));
+                        for (byte value : bytes) actual.append(String.format(Locale.ROOT, "%02x", value));
                         cached = new FileStamp(size, modified, actual.toString());
                         verifiedFiles.put(path, cached);
                     }

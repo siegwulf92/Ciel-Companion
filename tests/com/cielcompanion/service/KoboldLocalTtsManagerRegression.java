@@ -49,6 +49,10 @@ public final class KoboldLocalTtsManagerRegression {
         // The old Breeze cache remains on disk, but a Qwen-primary route is
         // decided before the cache layer; this source-level guard is intentional.
         String speech = Files.readString(Path.of("src/main/java/com/cielcompanion/service/SpeechService.java"));
+        String manager = Files.readString(Path.of("src/main/java/com/cielcompanion/service/KoboldLocalTtsManager.java"));
+        if (manager.contains("Files.readAllBytes(path)") || !manager.contains("new byte[1024 * 1024]")) {
+            throw new AssertionError("model hashing is not bounded-memory");
+        }
         if (!speech.contains("!qwenLocalPrimary && !localSuccess && BreezeSpeechService.isAvailable()")) {
             throw new AssertionError("Qwen primary can still enter Breeze cache path");
         }
