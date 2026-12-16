@@ -67,10 +67,16 @@ public final class KoboldLocalTtsManager {
         if (config == null) return false;
         synchronized (LOCK) {
             if (managedProcess != null && !managedProcess.isAlive()) managedProcess = null;
-            if (config.probe.ready(config.endpoint)) {
+            // A healthy port is not enough: it may belong to another model,
+            // another user's service, or a stale helper.  Only a process this
+            // manager started may satisfy readiness.  The requestReady path
+            // deliberately refuses an unowned listener and falls back.
+            boolean endpointReady = config.probe.ready(config.endpoint);
+            if (acceptsReady(managedProcess != null && managedProcess.isAlive(), endpointReady)) {
                 retryNanos = RETRY_MIN_NANOS;
                 return true;
             }
+            if (endpointReady) return false;
             long now = System.nanoTime();
             if (now < nextAttemptNanos || !config.gpu.admits()) return false;
             if (managedProcess != null && managedProcess.isAlive()) return false;
@@ -133,6 +139,11 @@ public final class KoboldLocalTtsManager {
         String host = endpoint.getHost();
         return ("127.0.0.1".equals(host) || "localhost".equalsIgnoreCase(host)
                 || "::1".equals(host)) && endpoint.getPort() >= 1 && endpoint.getPort() <= 65535;
+    }
+
+    /** Readiness is trusted only for a live process owned by this manager. */
+    static boolean acceptsReady(boolean ownedProcessAlive, boolean endpointReady) {
+        return ownedProcessAlive && endpointReady;
     }
 
     static List<String> commandFor(Path runner, Path model, URI endpoint) {

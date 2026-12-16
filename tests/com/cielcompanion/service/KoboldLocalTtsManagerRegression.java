@@ -14,6 +14,11 @@ public final class KoboldLocalTtsManagerRegression {
         if (!KoboldLocalTtsManager.validLoopbackEndpoint(URI.create("http://127.0.0.1:5119"))) {
             throw new AssertionError("loopback endpoint rejected");
         }
+        if (KoboldLocalTtsManager.acceptsReady(false, true)
+                || !KoboldLocalTtsManager.acceptsReady(true, true)
+                || KoboldLocalTtsManager.acceptsReady(true, false)) {
+            throw new AssertionError("unowned or dead listener was trusted as ready");
+        }
         for (String value : new String[]{"http://0.0.0.0:5119", "http://192.0.2.10:5119", "https://127.0.0.1:5119"}) {
             if (KoboldLocalTtsManager.validLoopbackEndpoint(URI.create(value))) {
                 throw new AssertionError("unsafe endpoint accepted: " + value);
