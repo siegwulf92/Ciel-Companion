@@ -3,8 +3,12 @@ package com.cielcompanion.service;
 import com.cielcompanion.util.ProjectPaths;
 
 import java.io.InputStream;
-import java.net.HttpURLConnection;
+import java.io.BufferedReader;
+import java.io.OutputStream;
+import java.io.InputStreamReader;
+import java.net.InetSocketAddress;
 import java.net.URI;
+import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -28,6 +32,7 @@ public final class KoboldLocalTtsManager {
     interface ProcessHandleLike {
         boolean isAlive();
         void destroy();
+        default void destroyTree() { destroy(); }
     }
 
     interface ProcessLauncher {
@@ -97,7 +102,7 @@ public final class KoboldLocalTtsManager {
                 // The caller owns provider fallback; never turn a helper fault
                 // into a speech failure or a visible retry loop.
             }
-            if (managedProcess != null && managedProcess.isAlive()) managedProcess.destroy();
+            if (managedProcess != null && managedProcess.isAlive()) managedProcess.destroyTree();
             managedProcess = null;
             nextAttemptNanos = System.nanoTime() + retryNanos;
             retryNanos = Math.min(RETRY_MAX_NANOS, retryNanos * 2L);
@@ -129,7 +134,7 @@ public final class KoboldLocalTtsManager {
     /** Stops only a process this manager launched; never touches an unowned listener. */
     public static void shutdown() {
         synchronized (LOCK) {
-            if (managedProcess != null && managedProcess.isAlive()) managedProcess.destroy();
+            if (managedProcess != null && managedProcess.isAlive()) managedProcess.destroyTree();
             managedProcess = null;
             startInFlight = false;
         }
@@ -268,20 +273,25 @@ public final class KoboldLocalTtsManager {
 
     private static final class HttpProbe implements ReadinessProbe {
         @Override public boolean ready(URI endpoint) {
-            HttpURLConnection connection = null;
-            try {
-                URI probe = URI.create(endpoint.toString().replaceAll("/+$", "") + "/api/extra/version");
-                connection = (HttpURLConnection) probe.toURL().openConnection();
-                connection.setConnectTimeout(700);
-                connection.setReadTimeout(1_200);
-                connection.setRequestMethod("GET");
-                connection.setInstanceFollowRedirects(false);
-                int status = connection.getResponseCode();
+            if (!validLoopbackEndpoint(endpoint)) return false;
+            try (Socket socket = new Socket()) {
+                socket.connect(new InetSocketAddress(endpoint.getHost(), endpoint.getPort()), 700);
+                socket.setSoTimeout(1_200);
+                OutputStream output = socket.getOutputStream();
+                output.write(("GET /api/extra/version HTTP/1.1\r\nHost: "
+                        + endpoint.getHost() + "\r\nConnection: close\r\n\r\n")
+                        .getBytes(StandardCharsets.US_ASCII));
+                output.flush();
+                BufferedReader reader = new BufferedReader(
+                        new InputStreamReader(socket.getInputStream(), StandardCharsets.US_ASCII));
+                String statusLine = reader.readLine();
+                if (statusLine == null || !statusLine.startsWith("HTTP/")) return false;
+                String[] fields = statusLine.split("\\s+", 3);
+                if (fields.length < 2) return false;
+                int status = Integer.parseInt(fields[1]);
                 return status >= 200 && status < 300;
             } catch (Exception ignored) {
                 return false;
-            } finally {
-                if (connection != null) connection.disconnect();
             }
         }
     }
@@ -343,5 +353,21 @@ public final class KoboldLocalTtsManager {
     private record Handle(ProcessHandle process) implements ProcessHandleLike {
         @Override public boolean isAlive() { return process.isAlive(); }
         @Override public void destroy() { process.destroy(); }
+        @Override public void destroyTree() {
+            List<ProcessHandle> descendants = process.descendants().toList();
+            descendants.forEach(ProcessHandle::destroy);
+            process.destroy();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            while (System.nanoTime() < deadline && process.isAlive()) {
+                try { Thread.sleep(50L); } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+            if (process.isAlive()) process.destroyForcibly();
+            for (ProcessHandle child : descendants) {
+                if (child.isAlive()) child.destroyForcibly();
+            }
+        }
     }
 }
