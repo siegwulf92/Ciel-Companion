@@ -15,6 +15,16 @@ public class LocalTtsProfileRegression {
             Files.write(reference, new byte[] { 'R', 'I', 'F', 'F' });
             Path resolved = LocalTtsProfile.resolveReferenceFile("ciel-reference.wav");
             if (!resolved.equals(reference)) throw new AssertionError("OneDrive Music was not selected: " + resolved);
+            Path ellipsis = oneDrive.resolve("session restored...wav");
+            Files.write(ellipsis, new byte[] { 'E', 'L', 'L' });
+            Path ellipsisResolved = LocalTtsProfile.resolveReferenceFile("session restored...wav");
+            if (!ellipsisResolved.equals(ellipsis)) {
+                throw new AssertionError("Literal ellipsis filename was rejected: " + ellipsisResolved);
+            }
+            Path invalid = LocalTtsProfile.resolveReferenceFile("..\\escape.wav");
+            if (!invalid.endsWith("__invalid_reference__.wav")) {
+                throw new AssertionError("Traversal filename was accepted: " + invalid);
+            }
             System.out.println("Local TTS reference discovery passed for OneDrive Music.");
         } finally {
             if (previous == null) System.clearProperty("user.home");

@@ -23,7 +23,7 @@ public final class LocalTtsProfile {
 
     public static void logReferenceStatus() {
         String name = Settings.getLocalTtsReferenceFileName();
-        if (name == null || name.isBlank() || name.contains("..") || name.contains("\\") || name.contains("/")) {
+        if (!isSafeFileName(name)) {
             System.out.println("[Local TTS] Reference WAV unavailable reason=invalid-filename");
             return;
         }
@@ -52,8 +52,7 @@ public final class LocalTtsProfile {
     /** Resolve the configured local reference, with a OneDrive Music fallback. */
     public static Path resolveReferenceFile(String name) {
         Path home = Path.of(System.getProperty("user.home", ""));
-        if (name == null || name.isBlank() || name.contains("..")
-                || name.contains("\\") || name.contains("/")) {
+        if (!isSafeFileName(name)) {
             return home.resolve("Music").resolve("__invalid_reference__.wav");
         }
         String configured = Settings.getLocalTtsReferenceDirectory();
@@ -68,6 +67,17 @@ public final class LocalTtsProfile {
             return candidates.get(0);
         }
         return ProjectPaths.root().resolve(directory).normalize().resolve(name).normalize();
+    }
+
+    private static boolean isSafeFileName(String name) {
+        if (name == null || name.isBlank() || name.contains("\\") || name.contains("/")) return false;
+        try {
+            Path filename = Path.of(name);
+            return !filename.isAbsolute() && filename.getNameCount() == 1
+                    && !".".equals(name) && !"..".equals(name);
+        } catch (RuntimeException invalidPath) {
+            return false;
+        }
     }
 
     private static String sha256(Path file) throws Exception {

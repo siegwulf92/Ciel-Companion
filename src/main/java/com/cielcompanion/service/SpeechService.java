@@ -90,6 +90,11 @@ public class SpeechService {
                 BreezeSpeechService.initialize();
                 LocalTtsProfile.logReferenceStatus();
                 providersInitialized = true;
+                // Cached startup/fixed lines remain first-class and do not
+                // wait on Qwen.  Warm the optional owned runner in the
+                // manager's background executor so an uncached line can use
+                // it later without a foreground cold-start stall.
+                KoboldLocalTtsManager.warmAsync();
             } catch (RuntimeException failure) {
                 // Allow the next boot phase to retry if a provider was still
                 // unavailable during startup.
@@ -98,6 +103,7 @@ public class SpeechService {
             }
         } else {
             System.out.println("Ciel Debug: Speech providers already initialized; refreshed listener binding.");
+            KoboldLocalTtsManager.warmAsync();
         }
         System.out.println("Ciel Debug: SpeechService initialized.");
     }
@@ -828,6 +834,14 @@ public class SpeechService {
             if (voiceListener != null) voiceListener.setInternalMute(true);
             isActivelySpeaking.set(true);
             AzureSpeechService.isIntentionalCancellation = false;
+
+            FixedLineSpeechCache.Result fixedLine = FixedLineSpeechCache.tryPlay(text, key, langCode);
+            if (fixedLine == FixedLineSpeechCache.Result.HIT
+                    || fixedLine == FixedLineSpeechCache.Result.DUPLICATE) {
+                System.out.println("[Speech Delivery] status=completed key=" + safeSpeechLogKey(key)
+                        + " provider=local-fixed-cache result=" + fixedLine);
+                return true;
+            }
 
             boolean breezeSuccess = false;
             boolean localSuccess = false;

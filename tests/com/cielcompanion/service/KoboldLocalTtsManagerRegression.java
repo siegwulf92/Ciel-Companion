@@ -7,6 +7,13 @@ import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 /** Focused policy/readiness checks for the opt-in local Qwen lifecycle. */
 public final class KoboldLocalTtsManagerRegression {
@@ -65,6 +72,232 @@ public final class KoboldLocalTtsManagerRegression {
         if (!speech.contains("!qwenLocalPrimary && !breezeSuccess && !azureSuccess")) {
             throw new AssertionError("Qwen primary can still enter generated Breeze fallback");
         }
+        if (!speech.contains("KoboldLocalTtsManager.warmAsync()")) {
+            throw new AssertionError("startup does not schedule non-blocking Qwen warm-up");
+        }
+        asyncPositivePathRegression();
+        hashDoesNotHoldLifecycleLock();
+        staleReadyRecoveryRegression();
+        concurrencyRegression();
         System.out.println("Kobold local TTS manager regression passed");
+    }
+
+    private static void hashDoesNotHoldLifecycleLock() throws Exception {
+        Path file = Files.createTempFile("qwen-hash-lock", ".bin");
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            KoboldLocalTtsManager.setHashReaderForTests(path -> {
+                entered.countDown();
+                if (!release.await(2, TimeUnit.SECONDS)) throw new AssertionError("hash release timed out");
+                return new KoboldLocalTtsManager.FileStamp(Files.size(path),
+                        Files.getLastModifiedTime(path).toMillis(), "expected");
+            });
+            Future<Boolean> hashing = executor.submit(() ->
+                    KoboldLocalTtsManager.Config.hashMatchesForTests(file, "expected"));
+            if (!entered.await(2, TimeUnit.SECONDS)) throw new AssertionError("hash reader was not entered");
+            long begin = System.nanoTime();
+            KoboldLocalTtsManager.shutdown();
+            if (TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - begin) > 200) {
+                throw new AssertionError("shutdown blocked behind file hashing");
+            }
+            release.countDown();
+            if (!hashing.get(2, TimeUnit.SECONDS)) throw new AssertionError("hash did not validate");
+        } finally {
+            release.countDown();
+            KoboldLocalTtsManager.clearHashReaderForTests();
+            executor.shutdownNow();
+            Files.deleteIfExists(file);
+        }
+    }
+
+    private static void staleReadyRecoveryRegression() throws Exception {
+        AtomicInteger launches = new AtomicInteger();
+        AtomicReference<FakeProcess> lastProcess = new AtomicReference<>();
+        java.util.concurrent.atomic.AtomicBoolean launched = new java.util.concurrent.atomic.AtomicBoolean();
+        KoboldLocalTtsManager.Config recovering = new KoboldLocalTtsManager.Config(
+                URI.create("http://127.0.0.1:5119"),
+                Path.of("C:\\qwen\\koboldcpp.exe"), Path.of("C:\\qwen\\model.gguf"),
+                Path.of("C:\\qwen"),
+                (command, directory) -> {
+                    launches.incrementAndGet();
+                    FakeProcess process = new FakeProcess();
+                    lastProcess.set(process);
+                    launched.set(true);
+                    return process;
+                },
+                endpoint -> launched.get(),
+                () -> true, "stale-recovery");
+        KoboldLocalTtsManager.setTestConfigForTests(recovering);
+        if (KoboldLocalTtsManager.requestReady()) throw new AssertionError("cold recovery request was ready");
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+        boolean ready = false;
+        while (System.nanoTime() < deadline) {
+            if (KoboldLocalTtsManager.requestReady()) { ready = true; break; }
+            Thread.sleep(10);
+        }
+        if (!ready || launches.get() != 1) throw new AssertionError("initial helper did not become ready once");
+        FakeProcess first = lastProcess.get();
+        Thread.sleep(2_100);
+        launched.set(false);
+        if (KoboldLocalTtsManager.requestReady()) throw new AssertionError("expired helper still reported ready");
+        deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+        ready = false;
+        while (System.nanoTime() < deadline) {
+            if (KoboldLocalTtsManager.requestReady()) { ready = true; break; }
+            Thread.sleep(10);
+        }
+        if (!ready || launches.get() != 2 || first.destroyCount.get() != 1) {
+            throw new AssertionError("unresponsive helper recovery was not single-admission");
+        }
+        KoboldLocalTtsManager.shutdown();
+        KoboldLocalTtsManager.clearTestConfigForTests();
+    }
+
+    private static void asyncPositivePathRegression() throws Exception {
+        AtomicInteger probes = new AtomicInteger();
+        CountDownLatch readyProbe = new CountDownLatch(1);
+        FakeProcess process = new FakeProcess();
+        KoboldLocalTtsManager.Config same = new KoboldLocalTtsManager.Config(
+                URI.create("http://127.0.0.1:5119"),
+                Path.of("C:\\qwen\\koboldcpp.exe"), Path.of("C:\\qwen\\model.gguf"),
+                Path.of("C:\\qwen"),
+                (command, directory) -> process,
+                endpoint -> {
+                    if (probes.incrementAndGet() > 1) readyProbe.countDown();
+                    return probes.get() > 1;
+                },
+                () -> true, "same-profile");
+        KoboldLocalTtsManager.setTestConfigForTests(same);
+        long begin = System.nanoTime();
+        if (KoboldLocalTtsManager.warmAsync()) throw new AssertionError("startup warm-up was synchronously ready");
+        if (TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - begin) > 200) {
+            throw new AssertionError("first request blocked on async startup");
+        }
+        if (!readyProbe.await(2, TimeUnit.SECONDS)) throw new AssertionError("worker never reached ready probe");
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+        boolean becameReady = false;
+        while (System.nanoTime() < deadline) {
+            if (KoboldLocalTtsManager.requestReady()) {
+                becameReady = true;
+                break;
+            }
+            Thread.sleep(10);
+        }
+        if (!becameReady) throw new AssertionError("ready owned helper was never returned to speech path");
+
+        KoboldLocalTtsManager.shutdown();
+        if (KoboldLocalTtsManager.requestReady()) throw new AssertionError("stopped helper still reported ready");
+        KoboldLocalTtsManager.clearTestConfigForTests();
+        if (KoboldLocalTtsManager.requestReady()) throw new AssertionError("disabled test profile reported ready");
+    }
+
+    private static void concurrencyRegression() throws Exception {
+        CountDownLatch probeEntered = new CountDownLatch(1);
+        CountDownLatch releaseProbe = new CountDownLatch(1);
+        AtomicInteger launches = new AtomicInteger();
+        KoboldLocalTtsManager.ProcessHandleLike fake = new FakeProcess();
+        KoboldLocalTtsManager.Config stalled = new KoboldLocalTtsManager.Config(
+                URI.create("http://127.0.0.1:5119"),
+                Path.of("C:\\qwen\\koboldcpp.exe"), Path.of("C:\\qwen\\model.gguf"),
+                Path.of("C:\\qwen"),
+                (command, directory) -> {
+                    launches.incrementAndGet();
+                    return fake;
+                },
+                endpoint -> {
+                    probeEntered.countDown();
+                    try { releaseProbe.await(2, TimeUnit.SECONDS); }
+                    catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+                    return false;
+                },
+                () -> true);
+        KoboldLocalTtsManager.setTestConfigForTests(stalled);
+        long begin = System.nanoTime();
+        if (KoboldLocalTtsManager.requestReady()) throw new AssertionError("cold request unexpectedly ready");
+        if (TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - begin) > 200) {
+            throw new AssertionError("requestReady blocked while config/probe was pending");
+        }
+        if (!probeEntered.await(2, TimeUnit.SECONDS)) throw new AssertionError("worker never entered probe");
+        begin = System.nanoTime();
+        KoboldLocalTtsManager.requestReady();
+        if (TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - begin) > 200) {
+            throw new AssertionError("second request blocked behind first worker");
+        }
+        begin = System.nanoTime();
+        KoboldLocalTtsManager.shutdown();
+        if (TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - begin) > 200) {
+            throw new AssertionError("shutdown blocked behind a pending probe");
+        }
+        releaseProbe.countDown();
+        Thread.sleep(100);
+        if (launches.get() != 0) throw new AssertionError("cancelled worker launched after shutdown");
+
+        CountDownLatch launchEntered = new CountDownLatch(1);
+        CountDownLatch releaseLaunch = new CountDownLatch(1);
+        AtomicReference<FakeProcess> launchedDuringShutdown = new AtomicReference<>();
+        KoboldLocalTtsManager.Config blockedLaunch = new KoboldLocalTtsManager.Config(
+                URI.create("http://127.0.0.1:5119"),
+                Path.of("C:\\qwen\\koboldcpp.exe"), Path.of("C:\\qwen\\model.gguf"),
+                Path.of("C:\\qwen"),
+                (command, directory) -> {
+                    launchEntered.countDown();
+                    try { releaseLaunch.await(2, TimeUnit.SECONDS); }
+                    catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+                    FakeProcess process = new FakeProcess();
+                    launchedDuringShutdown.set(process);
+                    return process;
+                },
+                endpoint -> false,
+                () -> true);
+        KoboldLocalTtsManager.setTestConfigForTests(blockedLaunch);
+        KoboldLocalTtsManager.requestReady();
+        if (!launchEntered.await(2, TimeUnit.SECONDS)) throw new AssertionError("worker never entered launch");
+        begin = System.nanoTime();
+        KoboldLocalTtsManager.shutdown();
+        if (TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - begin) > 200) {
+            throw new AssertionError("shutdown blocked behind an in-flight launch");
+        }
+        releaseLaunch.countDown();
+        long deadline;
+        deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+        while (launchedDuringShutdown.get() == null && System.nanoTime() < deadline) Thread.sleep(10);
+        FakeProcess orphan = launchedDuringShutdown.get();
+        if (orphan == null || orphan.destroyCount.get() != 1) {
+            throw new AssertionError("cancelled in-flight launch was not retired exactly once");
+        }
+
+        AtomicInteger readyProbes = new AtomicInteger();
+        AtomicInteger admitted = new AtomicInteger();
+        KoboldLocalTtsManager.Config singleAdmission = new KoboldLocalTtsManager.Config(
+                URI.create("http://127.0.0.1:5119"),
+                Path.of("C:\\qwen\\koboldcpp.exe"), Path.of("C:\\qwen\\model.gguf"),
+                Path.of("C:\\qwen"),
+                (command, directory) -> {
+                    admitted.incrementAndGet();
+                    return new FakeProcess();
+                },
+                endpoint -> readyProbes.incrementAndGet() > 1,
+                () -> true);
+        KoboldLocalTtsManager.setTestConfigForTests(singleAdmission);
+        KoboldLocalTtsManager.requestReady();
+        KoboldLocalTtsManager.requestReady();
+        deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+        while (admitted.get() == 0 && System.nanoTime() < deadline) Thread.sleep(10);
+        if (admitted.get() != 1) throw new AssertionError("worker admission was duplicated: " + admitted.get());
+        KoboldLocalTtsManager.shutdown();
+        KoboldLocalTtsManager.clearTestConfigForTests();
+    }
+
+    private static final class FakeProcess implements KoboldLocalTtsManager.ProcessHandleLike {
+        private volatile boolean alive = true;
+        private final AtomicInteger destroyCount = new AtomicInteger();
+        @Override public boolean isAlive() { return alive; }
+        @Override public void destroy() {
+            if (alive) destroyCount.incrementAndGet();
+            alive = false;
+        }
+        void die() { alive = false; }
     }
 }
