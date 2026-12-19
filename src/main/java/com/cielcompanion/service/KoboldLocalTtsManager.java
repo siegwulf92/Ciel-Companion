@@ -22,6 +22,8 @@ import java.util.HashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 
 /**
  * Owns the optional Qwen/Kobold helper lifecycle.  It is deliberately opt-in:
@@ -54,6 +56,12 @@ public final class KoboldLocalTtsManager {
         thread.setDaemon(true);
         return thread;
     });
+    private static final ScheduledExecutorService SUPERVISOR = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread thread = new Thread(r, "ciel-qwen-runner-supervisor");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private static final long SUPERVISOR_PERIOD_SECONDS = 15L;
     private static final long RETRY_MIN_NANOS = Duration.ofSeconds(5).toNanos();
     private static final long RETRY_MAX_NANOS = Duration.ofMinutes(1).toNanos();
     private static final long READY_TIMEOUT_MILLIS = 30_000L;
@@ -66,6 +74,7 @@ public final class KoboldLocalTtsManager {
     private static long lifecycleGeneration;
     private static String inFlightIdentity;
     private static ReadyState readyState;
+    private static ScheduledFuture<?> supervisorTask;
     private static volatile Config testConfig;
     private static final Map<Path, FileStamp> verifiedFiles = new HashMap<>();
 
@@ -300,17 +309,49 @@ public final class KoboldLocalTtsManager {
         return requestReady();
     }
 
+    /**
+     * Starts the low-frequency post-core watchdog. It never launches a second
+     * manager and delegates all ownership, backoff and shutdown fencing to the
+     * existing non-blocking request path.
+     */
+    public static void startSupervisor() {
+        synchronized (LOCK) {
+            if (!qwenEnabled()) return;
+            if (supervisorTask != null && !supervisorTask.isCancelled()
+                    && !supervisorTask.isDone()) return;
+            supervisorTask = SUPERVISOR.scheduleWithFixedDelay(
+                    KoboldLocalTtsManager::superviseOnce,
+                    SUPERVISOR_PERIOD_SECONDS, SUPERVISOR_PERIOD_SECONDS, TimeUnit.SECONDS);
+        }
+    }
+
+    private static void superviseOnce() {
+        if (!qwenEnabled()) {
+            shutdown();
+            return;
+        }
+        requestReady();
+    }
+
+    static void supervisorTickForTests() {
+        superviseOnce();
+    }
+
     /** Stops only a process this manager launched; never touches an unowned listener. */
     public static void shutdown() {
         ProcessHandleLike owned;
+        ScheduledFuture<?> supervisor;
         synchronized (LOCK) {
             lifecycleGeneration++;
             owned = managedProcess;
+            supervisor = supervisorTask;
+            supervisorTask = null;
             managedProcess = null;
             readyState = null;
             startInFlight = false;
             inFlightIdentity = null;
         }
+        if (supervisor != null) supervisor.cancel(false);
         if (owned != null && owned.isAlive()) owned.destroyTree();
     }
 

@@ -79,6 +79,7 @@ public final class KoboldLocalTtsManagerRegression {
         hashDoesNotHoldLifecycleLock();
         staleReadyRecoveryRegression();
         healthyExpiryKeepsOwnedRunnerWarm();
+        supervisorRecoversWithoutSpeech();
         concurrencyRegression();
         System.out.println("Kobold local TTS manager regression passed");
     }
@@ -236,6 +237,59 @@ public final class KoboldLocalTtsManagerRegression {
         }
         KoboldLocalTtsManager.shutdown();
         KoboldLocalTtsManager.clearTestConfigForTests();
+    }
+
+    private static void supervisorRecoversWithoutSpeech() throws Exception {
+        AtomicInteger launches = new AtomicInteger();
+        AtomicReference<FakeProcess> processRef = new AtomicReference<>();
+        java.util.concurrent.atomic.AtomicBoolean endpointUp = new java.util.concurrent.atomic.AtomicBoolean();
+        KoboldLocalTtsManager.Config supervised = new KoboldLocalTtsManager.Config(
+                URI.create("http://127.0.0.1:5119"),
+                Path.of("C:\\qwen\\koboldcpp.exe"), Path.of("C:\\qwen\\model.gguf"),
+                Path.of("C:\\qwen"),
+                (command, directory) -> {
+                    launches.incrementAndGet();
+                    FakeProcess process = new FakeProcess();
+                    processRef.set(process);
+                    endpointUp.set(true);
+                    return process;
+                },
+                endpoint -> endpointUp.get(),
+                () -> true, "supervised-recovery");
+        KoboldLocalTtsManager.setTestConfigForTests(supervised);
+        long begin = System.nanoTime();
+        KoboldLocalTtsManager.supervisorTickForTests();
+        if (TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - begin) > 200) {
+            throw new AssertionError("supervisor tick blocked the foreground path");
+        }
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+        while (launches.get() == 0 && System.nanoTime() < deadline) Thread.sleep(10);
+        if (launches.get() != 1) throw new AssertionError("supervisor did not warm one owned runner");
+        FakeProcess first = processRef.get();
+        first.die();
+        endpointUp.set(false);
+        begin = System.nanoTime();
+        KoboldLocalTtsManager.supervisorTickForTests();
+        if (TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - begin) > 200) {
+            throw new AssertionError("supervisor recovery blocked the foreground path");
+        }
+        endpointUp.set(false);
+        deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+        while (launches.get() < 2 && System.nanoTime() < deadline) {
+            KoboldLocalTtsManager.supervisorTickForTests();
+            Thread.sleep(10);
+        }
+        if (launches.get() != 2) throw new AssertionError("supervisor did not recover a dropped runner");
+        KoboldLocalTtsManager.shutdown();
+        KoboldLocalTtsManager.clearTestConfigForTests();
+
+        String main = Files.readString(Path.of("src/main/java/com/cielcompanion/CielCompanion.java"));
+        int core = main.indexOf("ShortTermMemoryService.initialize()");
+        int supervisor = main.indexOf("KoboldLocalTtsManager.startSupervisor()");
+        int background = main.indexOf("startBackgroundInitialization");
+        if (core < 0 || supervisor <= core || background <= supervisor) {
+            throw new AssertionError("post-core supervisor ordering is not explicit");
+        }
     }
 
     private static void concurrencyRegression() throws Exception {
