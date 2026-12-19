@@ -27,6 +27,23 @@ import java.util.concurrent.atomic.AtomicReference;
 
 public class AzureSpeechService {
 
+    /** Package-private test seam; production remains on the normal mixer path. */
+    interface ProviderOutputSink {
+        boolean play(File file, String key, String speechText);
+    }
+
+    /** Test-only, request-thread scoped; concurrent tests cannot replace each other. */
+    private static final ThreadLocal<ProviderOutputSink> testProviderOutputSink = new ThreadLocal<>();
+
+    static void setProviderOutputSinkForTests(ProviderOutputSink sink) {
+        if (sink == null) testProviderOutputSink.remove();
+        else testProviderOutputSink.set(sink);
+    }
+
+    static void clearProviderOutputSinkForTests() {
+        testProviderOutputSink.remove();
+    }
+
     private static SpeechConfig config;
     private static boolean isInitialized = false;
 
@@ -684,6 +701,10 @@ public class AzureSpeechService {
     }
 
     public static boolean playProviderWavFile(File file, String key, boolean primeOutput, String speechText) {
+        ProviderOutputSink sink = testProviderOutputSink.get();
+        if (sink != null) {
+            return file != null && file.isFile() && sink.play(file, key, speechText);
+        }
         return file != null && file.isFile() && playWav(file, key, primeOutput, speechText);
     }
 

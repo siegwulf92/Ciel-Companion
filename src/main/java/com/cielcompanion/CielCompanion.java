@@ -174,6 +174,10 @@ public class CielCompanion {
                     com.cielcompanion.ai.LoreAnalyzerService.initialize();
                     com.cielcompanion.ai.SkillEvolutionEngine.initialize();
                     com.cielcompanion.memory.stwm.ShortTermMemoryService.initialize();
+                    // Start the optional Qwen watchdog only after the core
+                    // services are bound. It is low-frequency and reuses the
+                    // manager's non-blocking ownership/backoff path.
+                    KoboldLocalTtsManager.startSupervisor();
 
                     System.out.println("Ciel Companion initialized successfully.");
 
@@ -226,6 +230,7 @@ public class CielCompanion {
             if (routerWatchdog != null) routerWatchdog.shutdownNow();
             ApcUpsService.stop();
             SpeechService.cleanup();
+            com.cielcompanion.service.KoboldLocalTtsManager.shutdown();
             
             System.out.println("Ciel Debug: Initiating graceful Swarm shutdown (VRAM Purge)...");
             killJarvis();

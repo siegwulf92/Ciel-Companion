@@ -90,6 +90,11 @@ public class SpeechService {
                 BreezeSpeechService.initialize();
                 LocalTtsProfile.logReferenceStatus();
                 providersInitialized = true;
+                // Cached startup/fixed lines remain first-class and do not
+                // wait on Qwen.  Warm the optional owned runner in the
+                // manager's background executor so an uncached line can use
+                // it later without a foreground cold-start stall.
+                KoboldLocalTtsManager.warmAsync();
             } catch (RuntimeException failure) {
                 // Allow the next boot phase to retry if a provider was still
                 // unavailable during startup.
@@ -98,6 +103,7 @@ public class SpeechService {
             }
         } else {
             System.out.println("Ciel Debug: Speech providers already initialized; refreshed listener binding.");
+            KoboldLocalTtsManager.warmAsync();
         }
         System.out.println("Ciel Debug: SpeechService initialized.");
     }
@@ -829,6 +835,14 @@ public class SpeechService {
             isActivelySpeaking.set(true);
             AzureSpeechService.isIntentionalCancellation = false;
 
+            FixedLineSpeechCache.Result fixedLine = FixedLineSpeechCache.tryPlay(text, key, langCode);
+            if (fixedLine == FixedLineSpeechCache.Result.HIT
+                    || fixedLine == FixedLineSpeechCache.Result.DUPLICATE) {
+                System.out.println("[Speech Delivery] status=completed key=" + safeSpeechLogKey(key)
+                        + " provider=local-fixed-cache result=" + fixedLine);
+                return true;
+            }
+
             boolean breezeSuccess = false;
             boolean localSuccess = false;
             String deliveryProvider = "none";
@@ -860,7 +874,7 @@ public class SpeechService {
             // Once a Breeze file exists, it is the preferred local voice. A
             // miss does not spend credits or delay speech: Azure supplies the
             // line immediately and queues a one-time Breeze prefetch below.
-            if (!localSuccess && BreezeSpeechService.isAvailable() && breezeEligible) {
+            if (!qwenLocalPrimary && !localSuccess && BreezeSpeechService.isAvailable() && breezeEligible) {
                 boolean breezeCacheHit = BreezeSpeechService.isCached(text, key, style, pitch, langCode);
                 boolean warmupComplete = Settings.isBreezeDynamicPrimary()
                         && BreezeSpeechService.isWarmupComplete();
@@ -882,6 +896,8 @@ public class SpeechService {
                                 + safeSpeechLogKey(key));
                     }
                 }
+            } else if (qwenLocalPrimary) {
+                System.out.println("[Breeze TTS] Skipped reason=qwen-primary");
             } else if (!BreezeSpeechService.isAvailable()) {
                 System.out.println("[Breeze TTS] Skipped reason=unavailable key=" + safeSpeechLogKey(key));
             } else if (!breezeEligible) {
@@ -900,7 +916,7 @@ public class SpeechService {
                     }
                 }
             }
-            if (!localSuccess && !breezeSuccess && Settings.isLocalTtsFallbackBeforeAzure()
+            if (!qwenLocalPrimary && !localSuccess && !breezeSuccess && Settings.isLocalTtsFallbackBeforeAzure()
                     && !ReportSpeechPolicy.isReportKey(key)) {
                 localSuccess = speakWithLocalSapi(text, langCode, taskGeneration);
                 if (localSuccess) {
@@ -917,7 +933,7 @@ public class SpeechService {
                 if (azureSuccess) {
                     deliveryProvider = "azure";
                     System.out.println("Ciel Debug: Azure Speech successful (Key: " + (key != null ? key : "Dynamic") + ", Style: " + style + ")");
-                    if (!isNonPrefetchableSpeechKey(key)) {
+                    if (!qwenLocalPrimary && !isNonPrefetchableSpeechKey(key)) {
                         queueBreezePrefetch(text, key, style, pitch, langCode);
                     }
                 } else {
@@ -929,7 +945,7 @@ public class SpeechService {
 
             // If both the Breeze cache and Azure are unavailable, a direct
             // Breeze request is still the last hosted-provider fallback.
-            if (!breezeSuccess && !azureSuccess && gameLaunchWindowOpen()
+            if (!qwenLocalPrimary && !breezeSuccess && !azureSuccess && gameLaunchWindowOpen()
                     && BreezeSpeechService.isAvailable() && breezeEligible
                     && ReportSpeechPolicy.maySynthesize(key, Settings.isBreezeReportSynthesisEnabled())) {
                 breezeSuccess = BreezeSpeechService.speak(text, key, style, pitch, langCode);

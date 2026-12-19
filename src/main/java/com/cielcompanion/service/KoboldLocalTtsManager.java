@@ -1,0 +1,691 @@
+package com.cielcompanion.service;
+
+import com.cielcompanion.util.ProjectPaths;
+
+import java.io.InputStream;
+import java.io.BufferedReader;
+import java.io.OutputStream;
+import java.io.InputStreamReader;
+import java.net.InetSocketAddress;
+import java.net.URI;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.HashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+
+/**
+ * Owns the optional Qwen/Kobold helper lifecycle.  It is deliberately opt-in:
+ * an invalid profile, missing model, unknown GPU headroom, non-loopback endpoint
+ * or failed readiness probe leaves the normal hosted fallback untouched.
+ */
+public final class KoboldLocalTtsManager {
+    interface ProcessHandleLike {
+        boolean isAlive();
+        void destroy();
+        default void destroyTree() { destroy(); }
+    }
+
+    interface ProcessLauncher {
+        ProcessHandleLike launch(List<String> command, Path workingDirectory) throws Exception;
+    }
+
+    interface ReadinessProbe {
+        boolean ready(URI endpoint);
+    }
+
+    interface GpuGuard {
+        boolean admits();
+        default boolean useGpu() { return true; }
+    }
+
+    private static final Object LOCK = new Object();
+    private static final ExecutorService STARTER = Executors.newSingleThreadExecutor(r -> {
+        Thread thread = new Thread(r, "ciel-qwen-runner-manager");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private static final ScheduledExecutorService SUPERVISOR = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread thread = new Thread(r, "ciel-qwen-runner-supervisor");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private static final long SUPERVISOR_PERIOD_SECONDS = 15L;
+    private static final long RETRY_MIN_NANOS = Duration.ofSeconds(5).toNanos();
+    private static final long RETRY_MAX_NANOS = Duration.ofMinutes(1).toNanos();
+    private static final long READY_TIMEOUT_MILLIS = 30_000L;
+    private static final long READY_TTL_NANOS = Duration.ofSeconds(2).toNanos();
+    private static final Object FILE_CACHE_LOCK = new Object();
+    private static ProcessHandleLike managedProcess;
+    private static long nextAttemptNanos;
+    private static long retryNanos = RETRY_MIN_NANOS;
+    private static boolean startInFlight;
+    private static long lifecycleGeneration;
+    private static String inFlightIdentity;
+    private static ReadyState readyState;
+    private static ScheduledFuture<?> supervisorTask;
+    private static volatile Config testConfig;
+    private static final Map<Path, FileStamp> verifiedFiles = new HashMap<>();
+
+    static record FileStamp(long size, long modified, String hash) {}
+    private record ReadyState(long generation, String identity, ProcessHandleLike process,
+                              long validUntilNanos) {}
+    interface HashReader {
+        FileStamp read(Path path) throws Exception;
+    }
+    private static volatile HashReader testHashReader;
+
+    private KoboldLocalTtsManager() {}
+
+    /** Starts or reattaches the configured helper without creating duplicates. */
+    public static boolean ensureReady() {
+        Config config = loadConfig();
+        if (config == null) return false;
+        long generation;
+        synchronized (LOCK) {
+            if (startInFlight) return false;
+            startInFlight = true;
+            inFlightIdentity = config.identity;
+            generation = ++lifecycleGeneration;
+        }
+        try {
+            return ensureReady(config, generation);
+        } finally {
+            synchronized (LOCK) {
+                if (generation == lifecycleGeneration) {
+                    startInFlight = false;
+                    inFlightIdentity = null;
+                }
+            }
+        }
+    }
+
+    private static boolean ensureReady(Config config, long generation) {
+        ProcessHandleLike current;
+        synchronized (LOCK) {
+            if (generation != lifecycleGeneration) return false;
+            if (readyState != null && !readyState.identity.equals(config.identity)) readyState = null;
+            if (managedProcess != null && !managedProcess.isAlive()) managedProcess = null;
+            current = managedProcess;
+        }
+        // A healthy port is not enough: it may belong to another model,
+        // another user's service, or a stale helper.  Only a process this
+        // manager started may satisfy readiness.  All probes and GPU checks
+        // stay outside LOCK so speech and shutdown remain responsive.
+        boolean endpointReady = config.probe.ready(config.endpoint);
+        synchronized (LOCK) {
+            if (generation != lifecycleGeneration) return false;
+            current = managedProcess;
+            if (acceptsReady(current != null && current.isAlive(), endpointReady)) {
+                readyState = new ReadyState(generation, config.identity, current,
+                        System.nanoTime() + READY_TTL_NANOS);
+                retryNanos = RETRY_MIN_NANOS;
+                return true;
+            }
+            readyState = null;
+            if (endpointReady) return false;
+            if (current != null && current.isAlive()) {
+                managedProcess = null;
+                nextAttemptNanos = System.nanoTime() + retryNanos;
+                retryNanos = Math.min(RETRY_MAX_NANOS, retryNanos * 2L);
+            } else {
+                current = null;
+            }
+            if (current == null && System.nanoTime() < nextAttemptNanos) return false;
+        }
+        if (current != null) {
+            current.destroyTree();
+            return false;
+        }
+        if (!config.gpu.admits()) {
+            synchronized (LOCK) {
+                if (generation == lifecycleGeneration) {
+                    nextAttemptNanos = System.nanoTime() + retryNanos;
+                    retryNanos = Math.min(RETRY_MAX_NANOS, retryNanos * 2L);
+                }
+            }
+            return false;
+        }
+        ProcessHandleLike launched = null;
+        try {
+            synchronized (LOCK) {
+                if (generation != lifecycleGeneration || managedProcess != null) return false;
+            }
+            launched = config.launcher.launch(config.command(), config.directory);
+            synchronized (LOCK) {
+                if (generation != lifecycleGeneration || managedProcess != null) {
+                    // shutdown or another admission won while launch was in flight
+                } else {
+                    managedProcess = launched;
+                    launched = null;
+                }
+            }
+        } catch (Exception ignored) {
+            // The caller owns provider fallback; never turn a helper fault
+            // into a speech failure or a visible retry loop.
+        }
+        if (launched != null) {
+            launched.destroyTree();
+            return false;
+        }
+        synchronized (LOCK) {
+            current = managedProcess;
+            if (generation != lifecycleGeneration || current == null) return false;
+        }
+        long deadline = System.currentTimeMillis() + READY_TIMEOUT_MILLIS;
+        while (System.currentTimeMillis() < deadline) {
+            synchronized (LOCK) {
+                if (generation != lifecycleGeneration || managedProcess != current) {
+                    current = null;
+                }
+            }
+            if (current == null) return false;
+            if (config.probe.ready(config.endpoint)) {
+                synchronized (LOCK) {
+                    if (generation == lifecycleGeneration && managedProcess == current) {
+                        readyState = new ReadyState(generation, config.identity, current,
+                                System.nanoTime() + READY_TTL_NANOS);
+                        retryNanos = RETRY_MIN_NANOS;
+                        nextAttemptNanos = 0L;
+                        return true;
+                    }
+                }
+                return false;
+            }
+            if (!current.isAlive()) break;
+            try { Thread.sleep(250L); }
+            catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        synchronized (LOCK) {
+            if (generation != lifecycleGeneration || managedProcess != current) return false;
+            readyState = null;
+            managedProcess = null;
+            nextAttemptNanos = System.nanoTime() + retryNanos;
+            retryNanos = Math.min(RETRY_MAX_NANOS, retryNanos * 2L);
+        }
+        current.destroyTree();
+        return false;
+    }
+
+    /** Non-blocking speech-path entry point; cold start and crash recovery run off the speech executor. */
+    public static boolean requestReady() {
+        if (!qwenEnabled()) {
+            shutdown();
+            return false;
+        }
+        String identity = currentIdentity();
+        ProcessHandleLike staleToStop = null;
+        long generation;
+        synchronized (LOCK) {
+            if (readyState != null) {
+                if (readyState.generation == lifecycleGeneration
+                        && readyState.identity.equals(identity)
+                        && managedProcess == readyState.process
+                        && readyState.process.isAlive()) {
+                    if (System.nanoTime() < readyState.validUntilNanos) return true;
+                    // Expiry is a health-refresh boundary, not permission to
+                    // kill a healthy owned runner. Re-probe asynchronously so
+                    // the speech path stays non-blocking and the warm process
+                    // remains available while the probe runs.
+                    if (!startInFlight) {
+                        startInFlight = true;
+                        inFlightIdentity = identity;
+                        generation = ++lifecycleGeneration;
+                        final long refreshGeneration = generation;
+                        STARTER.execute(() -> {
+                            try {
+                                Config config = loadConfig();
+                                if (config != null) ensureReady(config, refreshGeneration);
+                            } finally {
+                                synchronized (LOCK) {
+                                    if (refreshGeneration == lifecycleGeneration) {
+                                        startInFlight = false;
+                                        inFlightIdentity = null;
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    return true;
+                }
+                if (managedProcess == readyState.process) staleToStop = managedProcess;
+                readyState = null;
+                managedProcess = null;
+                lifecycleGeneration++;
+                startInFlight = false;
+            }
+            if (startInFlight && !identity.equals(inFlightIdentity)) {
+                lifecycleGeneration++;
+                startInFlight = false;
+                inFlightIdentity = null;
+                staleToStop = managedProcess;
+                managedProcess = null;
+            }
+            if (startInFlight || System.nanoTime() < nextAttemptNanos) return false;
+            startInFlight = true;
+            inFlightIdentity = identity;
+            generation = ++lifecycleGeneration;
+        }
+        ProcessHandleLike retire = staleToStop;
+        STARTER.execute(() -> {
+            try {
+                if (retire != null && retire.isAlive()) retire.destroyTree();
+                Config config = loadConfig();
+                if (config != null) ensureReady(config, generation);
+            } finally {
+                synchronized (LOCK) {
+                    if (generation == lifecycleGeneration) {
+                        startInFlight = false;
+                        inFlightIdentity = null;
+                    }
+                }
+            }
+        });
+        return false;
+    }
+
+    /**
+     * Begins the optional runner warm-up without making startup or cached
+     * greeting delivery wait for model validation or readiness.  The same
+     * admission and generation fences as the speech path guarantee at most
+     * one owned worker; callers may invoke this again after a later lifecycle
+     * phase without creating a duplicate helper.
+     */
+    public static boolean warmAsync() {
+        return requestReady();
+    }
+
+    /**
+     * Starts the low-frequency post-core watchdog. It never launches a second
+     * manager and delegates all ownership, backoff and shutdown fencing to the
+     * existing non-blocking request path.
+     */
+    public static void startSupervisor() {
+        synchronized (LOCK) {
+            if (!qwenEnabled()) return;
+            if (supervisorTask != null && !supervisorTask.isCancelled()
+                    && !supervisorTask.isDone()) return;
+            supervisorTask = SUPERVISOR.scheduleWithFixedDelay(
+                    KoboldLocalTtsManager::superviseOnce,
+                    SUPERVISOR_PERIOD_SECONDS, SUPERVISOR_PERIOD_SECONDS, TimeUnit.SECONDS);
+        }
+    }
+
+    private static void superviseOnce() {
+        if (!qwenEnabled()) {
+            shutdown();
+            return;
+        }
+        requestReady();
+    }
+
+    static void supervisorTickForTests() {
+        superviseOnce();
+    }
+
+    /** Stops only a process this manager launched; never touches an unowned listener. */
+    public static void shutdown() {
+        ProcessHandleLike owned;
+        ScheduledFuture<?> supervisor;
+        synchronized (LOCK) {
+            lifecycleGeneration++;
+            owned = managedProcess;
+            supervisor = supervisorTask;
+            supervisorTask = null;
+            managedProcess = null;
+            readyState = null;
+            startInFlight = false;
+            inFlightIdentity = null;
+        }
+        if (supervisor != null) supervisor.cancel(false);
+        if (owned != null && owned.isAlive()) owned.destroyTree();
+    }
+
+    private static boolean qwenEnabled() {
+        Config override = testConfig;
+        return override != null || (Settings.isLocalTtsKoboldEnabled()
+                && "qwen-local".equalsIgnoreCase(Settings.getTtsPrimaryProvider()));
+    }
+
+    private static Config loadConfig() {
+        Config override = testConfig;
+        return override != null ? override : Config.fromSettings();
+    }
+
+    private static String currentIdentity() {
+        Config override = testConfig;
+        if (override != null) return override.identity;
+        return String.join("\u001f",
+                Settings.getLocalTtsKoboldEndpoint(),
+                Settings.getLocalTtsKoboldRunner(),
+                Settings.getLocalTtsKoboldModel(),
+                Settings.getLocalTtsKoboldDirectory(),
+                Settings.getLocalTtsKoboldRunnerSha256(),
+                Settings.getLocalTtsKoboldModelSha256(),
+                Settings.getLocalTtsReferenceDirectory(),
+                Settings.getLocalTtsReferenceFileName(),
+                Settings.getLocalTtsReferenceSha256());
+    }
+
+    static boolean validLoopbackEndpoint(URI endpoint) {
+        if (endpoint == null || !"http".equalsIgnoreCase(endpoint.getScheme())) return false;
+        String host = endpoint.getHost();
+        return ("127.0.0.1".equals(host) || "localhost".equalsIgnoreCase(host)
+                || "::1".equals(host)) && endpoint.getPort() >= 1 && endpoint.getPort() <= 65535;
+    }
+
+    /** Readiness is trusted only for a live process owned by this manager. */
+    static boolean acceptsReady(boolean ownedProcessAlive, boolean endpointReady) {
+        return ownedProcessAlive && endpointReady;
+    }
+
+    static List<String> commandFor(Path runner, Path model, URI endpoint) {
+        return commandFor(runner, model, model.getParent(), endpoint);
+    }
+
+    static List<String> commandFor(Path runner, Path model, Path directory, URI endpoint) {
+        return commandFor(runner, model, directory, endpoint, true);
+    }
+
+    static List<String> commandFor(Path runner, Path model, Path directory, URI endpoint, boolean useGpu) {
+        List<String> command = new ArrayList<>(List.of(runner.toString(), "--cli", "--skiplauncher",
+                "--host", endpoint.getHost(), "--port", Integer.toString(endpoint.getPort()),
+                "--ttsmodel", model.toString(), "--ttsdir", directory.toString()));
+        if (useGpu) command.add("--ttsgpu");
+        return List.copyOf(command);
+    }
+
+    static boolean probeForTests(URI endpoint) {
+        return new HttpProbe().ready(endpoint);
+    }
+
+    static void setHashReaderForTests(HashReader reader) {
+        testHashReader = reader;
+        synchronized (FILE_CACHE_LOCK) { verifiedFiles.clear(); }
+    }
+
+    static void clearHashReaderForTests() {
+        testHashReader = null;
+        synchronized (FILE_CACHE_LOCK) { verifiedFiles.clear(); }
+    }
+
+    static void resetForTests() {
+        synchronized (LOCK) {
+            managedProcess = null;
+            nextAttemptNanos = 0L;
+            retryNanos = RETRY_MIN_NANOS;
+            startInFlight = false;
+            lifecycleGeneration++;
+            inFlightIdentity = null;
+            readyState = null;
+        }
+        synchronized (FILE_CACHE_LOCK) { verifiedFiles.clear(); }
+        testHashReader = null;
+    }
+
+    static void setTestConfigForTests(Config config) {
+        synchronized (LOCK) {
+            testConfig = config;
+            lifecycleGeneration++;
+            managedProcess = null;
+            startInFlight = false;
+            inFlightIdentity = null;
+            readyState = null;
+            nextAttemptNanos = 0L;
+            retryNanos = RETRY_MIN_NANOS;
+        }
+    }
+
+    static void clearTestConfigForTests() {
+        synchronized (LOCK) {
+            testConfig = null;
+            lifecycleGeneration++;
+            managedProcess = null;
+            startInFlight = false;
+            inFlightIdentity = null;
+            readyState = null;
+        }
+    }
+
+    static final class Config {
+        final URI endpoint;
+        final Path runner;
+        final Path model;
+        final Path directory;
+        final ProcessLauncher launcher;
+        final ReadinessProbe probe;
+        final GpuGuard gpu;
+        final String identity;
+
+        Config(URI endpoint, Path runner, Path model, Path directory,
+               ProcessLauncher launcher, ReadinessProbe probe, GpuGuard gpu) {
+            this(endpoint, runner, model, directory, launcher, probe, gpu,
+                    endpoint + "\u001f" + runner + "\u001f" + model + "\u001f" + directory);
+        }
+
+        Config(URI endpoint, Path runner, Path model, Path directory,
+               ProcessLauncher launcher, ReadinessProbe probe, GpuGuard gpu,
+               String identity) {
+            this.endpoint = endpoint;
+            this.runner = runner;
+            this.model = model;
+            this.directory = directory;
+            this.launcher = launcher;
+            this.probe = probe;
+            this.gpu = gpu;
+            this.identity = identity;
+        }
+
+        static Config fromSettings() {
+            if (!Settings.isLocalTtsKoboldEnabled()
+                    || !"qwen-local".equalsIgnoreCase(Settings.getTtsPrimaryProvider())) return null;
+            try {
+                URI endpoint = URI.create(Settings.getLocalTtsKoboldEndpoint());
+                if (!validLoopbackEndpoint(endpoint)) return null;
+                Path root = ProjectPaths.root();
+                if (Settings.getLocalTtsKoboldRunner().isBlank()
+                        || Settings.getLocalTtsKoboldModel().isBlank()
+                        || Settings.getLocalTtsKoboldDirectory().isBlank()
+                        || Settings.getLocalTtsKoboldRunnerSha256().isBlank()
+                        || Settings.getLocalTtsKoboldModelSha256().isBlank()
+                        || Settings.getLocalTtsReferenceSha256().isBlank()) return null;
+                Path runner = configuredPath(Settings.getLocalTtsKoboldRunner(), root);
+                Path model = configuredPath(Settings.getLocalTtsKoboldModel(), root);
+                Path directory = configuredPath(Settings.getLocalTtsKoboldDirectory(), root);
+                if (!Files.isRegularFile(runner) || !Files.isRegularFile(model)
+                        || directory == null || !Files.isDirectory(directory)
+                        || !hashMatches(runner, Settings.getLocalTtsKoboldRunnerSha256())
+                        || !hashMatches(model, Settings.getLocalTtsKoboldModelSha256())) return null;
+                Path reference = referenceFile();
+                if (!Files.isRegularFile(reference) || !hashMatches(reference, Settings.getLocalTtsReferenceSha256())) return null;
+                return new Config(endpoint, runner, model, directory, new DefaultLauncher(),
+                        new HttpProbe(), new NvidiaGuard(),
+                        String.join("\u001f",
+                                Settings.getLocalTtsKoboldEndpoint(),
+                                Settings.getLocalTtsKoboldRunner(),
+                                Settings.getLocalTtsKoboldModel(),
+                                Settings.getLocalTtsKoboldDirectory(),
+                                Settings.getLocalTtsKoboldRunnerSha256(),
+                                Settings.getLocalTtsKoboldModelSha256(),
+                                Settings.getLocalTtsReferenceDirectory(),
+                                Settings.getLocalTtsReferenceFileName(),
+                                Settings.getLocalTtsReferenceSha256()));
+            } catch (Exception ignored) {
+                return null;
+            }
+        }
+
+        List<String> command() { return commandFor(runner, model, directory, endpoint, gpu.useGpu()); }
+
+        private static Path referenceFile() {
+            return LocalTtsProfile.resolveReferenceFile(Settings.getLocalTtsReferenceFileName());
+        }
+
+        private static boolean hashMatches(Path path, String expected) {
+            try {
+                long size = Files.size(path);
+                long modified = Files.getLastModifiedTime(path).toMillis();
+                FileStamp cached;
+                synchronized (FILE_CACHE_LOCK) {
+                    cached = verifiedFiles.get(path);
+                }
+                if (cached == null || cached.size != size || cached.modified != modified) {
+                    // Model hashing may read gigabytes. Never hold the
+                    // lifecycle lock while doing I/O; shutdown and speech
+                    // admission must remain responsive.
+                    cached = readFileStamp(path, size, modified);
+                    if (cached == null) return false;
+                    long afterSize = Files.size(path);
+                    long afterModified = Files.getLastModifiedTime(path).toMillis();
+                    if (afterSize != size || afterModified != modified) return false;
+                    synchronized (FILE_CACHE_LOCK) {
+                        verifiedFiles.put(path, cached);
+                    }
+                }
+                return cached.hash.equalsIgnoreCase(expected.trim());
+            } catch (Exception ignored) { return false; }
+        }
+
+        private static FileStamp readFileStamp(Path path, long size, long modified) throws Exception {
+            HashReader reader = testHashReader;
+            if (reader != null) return reader.read(path);
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            try (InputStream input = Files.newInputStream(path)) {
+                byte[] buffer = new byte[1024 * 1024];
+                int count;
+                while ((count = input.read(buffer)) >= 0) {
+                    if (count > 0) digest.update(buffer, 0, count);
+                }
+            }
+            byte[] bytes = digest.digest();
+            StringBuilder actual = new StringBuilder();
+            for (byte value : bytes) actual.append(String.format(Locale.ROOT, "%02x", value));
+            return new FileStamp(size, modified, actual.toString());
+        }
+
+        static boolean hashMatchesForTests(Path path, String expected) {
+            return hashMatches(path, expected);
+        }
+
+
+        private static Path configuredPath(String value, Path fallback) {
+            if (value == null || value.isBlank()) return fallback;
+            Path path = Path.of(value);
+            return path.isAbsolute() ? path.normalize() : ProjectPaths.root().resolve(path).normalize();
+        }
+    }
+
+    private static final class HttpProbe implements ReadinessProbe {
+        @Override public boolean ready(URI endpoint) {
+            if (!validLoopbackEndpoint(endpoint)) return false;
+            try (Socket socket = new Socket()) {
+                socket.connect(new InetSocketAddress(endpoint.getHost(), endpoint.getPort()), 700);
+                socket.setSoTimeout(1_200);
+                OutputStream output = socket.getOutputStream();
+                output.write(("GET /api/extra/version HTTP/1.1\r\nHost: "
+                        + endpoint.getHost() + "\r\nConnection: close\r\n\r\n")
+                        .getBytes(StandardCharsets.US_ASCII));
+                output.flush();
+                BufferedReader reader = new BufferedReader(
+                        new InputStreamReader(socket.getInputStream(), StandardCharsets.US_ASCII));
+                String statusLine = reader.readLine();
+                if (statusLine == null || !statusLine.startsWith("HTTP/")) return false;
+                String[] fields = statusLine.split("\\s+", 3);
+                if (fields.length < 2) return false;
+                int status = Integer.parseInt(fields[1]);
+                return status >= 200 && status < 300;
+            } catch (Exception ignored) {
+                return false;
+            }
+        }
+    }
+
+    private static final class NvidiaGuard implements GpuGuard {
+        private volatile boolean lastUseGpu;
+
+        @Override public boolean admits() {
+            try {
+                Process p = new ProcessBuilder("nvidia-smi", "--query-gpu=memory.used,memory.total",
+                        "--format=csv,noheader,nounits").redirectErrorStream(true).start();
+                if (!p.waitFor(3, TimeUnit.SECONDS)) { p.destroyForcibly(); lastUseGpu = false; return true; }
+                if (p.exitValue() != 0) { lastUseGpu = false; return true; }
+                String line = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8)
+                        .lines().findFirst().orElse("");
+                String[] values = line.split(",");
+                if (values.length < 2) { lastUseGpu = false; return true; }
+                double used = Double.parseDouble(values[0].trim());
+                double total = Double.parseDouble(values[1].trim());
+                lastUseGpu = total > 0 && used / total < 0.95;
+                return true;
+            } catch (Exception ignored) {
+                // Explicit qwen-local may run CPU-only on machines without
+                // NVIDIA tooling; KoboldCpp then uses its normal CPU path.
+                lastUseGpu = false;
+                return true;
+            }
+        }
+
+        @Override public boolean useGpu() { return lastUseGpu; }
+    }
+
+    private static final class DefaultLauncher implements ProcessLauncher {
+        @Override public ProcessHandleLike launch(List<String> command, Path workingDirectory) throws Exception {
+            if (System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win")) {
+                String pythonw = ProjectPaths.pythonBackgroundExecutable();
+                if (!pythonw.toLowerCase(Locale.ROOT).endsWith("pythonw.exe")) {
+                    throw new IllegalStateException("windowless-pythonw-unavailable");
+                }
+                String script = "import subprocess,sys; p=subprocess.Popen(sys.argv[2:],cwd=sys.argv[1]," 
+                        + "creationflags=0x08000000,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL); print(p.pid,flush=True)";
+                List<String> wrapped = new ArrayList<>();
+                wrapped.add(pythonw); wrapped.add("-c"); wrapped.add(script);
+                wrapped.add(workingDirectory.toString()); wrapped.addAll(command);
+                Process bootstrap = new ProcessBuilder(wrapped).redirectError(ProcessBuilder.Redirect.DISCARD).start();
+                if (!bootstrap.waitFor(5, TimeUnit.SECONDS)) { bootstrap.destroyForcibly(); throw new IllegalStateException("hidden-launch-timeout"); }
+                String output = new String(bootstrap.getInputStream().readAllBytes(), StandardCharsets.UTF_8).trim();
+                if (output.isBlank()) throw new IllegalStateException("hidden-launch-no-pid");
+                long pid = Long.parseLong(output.lines().findFirst().orElseThrow());
+                return new Handle(ProcessHandle.of(pid).orElseThrow());
+            }
+            Process process = new ProcessBuilder(command).directory(workingDirectory.toFile())
+                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                    .redirectError(ProcessBuilder.Redirect.DISCARD).start();
+            return new Handle(process.toHandle());
+        }
+    }
+
+    private record Handle(ProcessHandle process) implements ProcessHandleLike {
+        @Override public boolean isAlive() { return process.isAlive(); }
+        @Override public void destroy() { process.destroy(); }
+        @Override public void destroyTree() {
+            List<ProcessHandle> descendants = process.descendants().toList();
+            descendants.forEach(ProcessHandle::destroy);
+            process.destroy();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            while (System.nanoTime() < deadline && process.isAlive()) {
+                try { Thread.sleep(50L); } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+            if (process.isAlive()) process.destroyForcibly();
+            for (ProcessHandle child : descendants) {
+                if (child.isAlive()) child.destroyForcibly();
+            }
+        }
+    }
+}
