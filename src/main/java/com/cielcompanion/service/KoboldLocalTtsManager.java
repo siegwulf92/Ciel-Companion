@@ -226,8 +226,31 @@ public final class KoboldLocalTtsManager {
                 if (readyState.generation == lifecycleGeneration
                         && readyState.identity.equals(identity)
                         && managedProcess == readyState.process
-                        && readyState.process.isAlive()
-                        && System.nanoTime() < readyState.validUntilNanos) {
+                        && readyState.process.isAlive()) {
+                    if (System.nanoTime() < readyState.validUntilNanos) return true;
+                    // Expiry is a health-refresh boundary, not permission to
+                    // kill a healthy owned runner. Re-probe asynchronously so
+                    // the speech path stays non-blocking and the warm process
+                    // remains available while the probe runs.
+                    if (!startInFlight) {
+                        startInFlight = true;
+                        inFlightIdentity = identity;
+                        generation = ++lifecycleGeneration;
+                        final long refreshGeneration = generation;
+                        STARTER.execute(() -> {
+                            try {
+                                Config config = loadConfig();
+                                if (config != null) ensureReady(config, refreshGeneration);
+                            } finally {
+                                synchronized (LOCK) {
+                                    if (refreshGeneration == lifecycleGeneration) {
+                                        startInFlight = false;
+                                        inFlightIdentity = null;
+                                    }
+                                }
+                            }
+                        });
+                    }
                     return true;
                 }
                 if (managedProcess == readyState.process) staleToStop = managedProcess;

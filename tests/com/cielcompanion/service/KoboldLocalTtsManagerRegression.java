@@ -78,6 +78,7 @@ public final class KoboldLocalTtsManagerRegression {
         asyncPositivePathRegression();
         hashDoesNotHoldLifecycleLock();
         staleReadyRecoveryRegression();
+        healthyExpiryKeepsOwnedRunnerWarm();
         concurrencyRegression();
         System.out.println("Kobold local TTS manager regression passed");
     }
@@ -141,8 +142,16 @@ public final class KoboldLocalTtsManagerRegression {
         FakeProcess first = lastProcess.get();
         Thread.sleep(2_100);
         launched.set(false);
-        if (KoboldLocalTtsManager.requestReady()) throw new AssertionError("expired helper still reported ready");
+        // Expiry must keep the owned process available to the non-blocking
+        // speech path while a background probe decides whether it really died.
+        if (!KoboldLocalTtsManager.requestReady()) throw new AssertionError("healthy-expiry refresh blocked speech path");
         deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+        while (first.destroyCount.get() == 0 && System.nanoTime() < deadline) Thread.sleep(10);
+        if (first.destroyCount.get() != 1) throw new AssertionError("failed refresh did not retire the dropped helper");
+        // The failed refresh applies the normal bounded backoff before a new
+        // owned launch. Verify that a later request repairs it without a
+        // duplicate launch storm.
+        deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(7);
         ready = false;
         while (System.nanoTime() < deadline) {
             if (KoboldLocalTtsManager.requestReady()) { ready = true; break; }
@@ -191,6 +200,42 @@ public final class KoboldLocalTtsManagerRegression {
         if (KoboldLocalTtsManager.requestReady()) throw new AssertionError("stopped helper still reported ready");
         KoboldLocalTtsManager.clearTestConfigForTests();
         if (KoboldLocalTtsManager.requestReady()) throw new AssertionError("disabled test profile reported ready");
+    }
+
+    private static void healthyExpiryKeepsOwnedRunnerWarm() throws Exception {
+        AtomicInteger launches = new AtomicInteger();
+        AtomicReference<FakeProcess> processRef = new AtomicReference<>();
+        java.util.concurrent.atomic.AtomicBoolean launched = new java.util.concurrent.atomic.AtomicBoolean();
+        KoboldLocalTtsManager.Config healthy = new KoboldLocalTtsManager.Config(
+                URI.create("http://127.0.0.1:5119"),
+                Path.of("C:\\qwen\\koboldcpp.exe"), Path.of("C:\\qwen\\model.gguf"),
+                Path.of("C:\\qwen"),
+                (command, directory) -> {
+                    launches.incrementAndGet();
+                    FakeProcess process = new FakeProcess();
+                    processRef.set(process);
+                    launched.set(true);
+                    return process;
+                },
+                endpoint -> launched.get(),
+                () -> true, "healthy-expiry");
+        KoboldLocalTtsManager.setTestConfigForTests(healthy);
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+        while (!KoboldLocalTtsManager.requestReady() && System.nanoTime() < deadline) {
+            Thread.sleep(10);
+        }
+        if (launches.get() != 1) throw new AssertionError("healthy helper did not launch once");
+        FakeProcess process = processRef.get();
+        Thread.sleep(2_100);
+        if (!KoboldLocalTtsManager.requestReady()) {
+            throw new AssertionError("expired healthy helper blocked the speech path");
+        }
+        Thread.sleep(250);
+        if (launches.get() != 1 || process.destroyCount.get() != 0) {
+            throw new AssertionError("healthy expiry retired or duplicated the owned helper");
+        }
+        KoboldLocalTtsManager.shutdown();
+        KoboldLocalTtsManager.clearTestConfigForTests();
     }
 
     private static void concurrencyRegression() throws Exception {
