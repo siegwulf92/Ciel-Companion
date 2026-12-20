@@ -64,8 +64,20 @@ public final class InitiativeLedgerService {
                 if (key.equals(row.get("key").getAsString())) {
                     String status = value(row, "status", "unknown");
                     long next = longValue(row, "next_attempt_at", 0L);
-                    if (("running".equals(status) || "queued".equals(status)) && next <= now) return null;
+                    if ("completed".equals(status)) return null;
+                    if ("superseded".equals(status)) return null;
                     if ("running".equals(status) || "queued".equals(status)) return null;
+                    if (("pending".equals(status) || "failed".equals(status)) && next > now) return null;
+                    if ("pending".equals(status) || "failed".equals(status)) {
+                        row.addProperty("status", "running");
+                        row.addProperty("updated_at", Instant.ofEpochMilli(now).toString());
+                        row.addProperty("next_attempt_at", now);
+                        row.addProperty("attempts", longValue(row, "attempts", 0L) + 1L);
+                        row.remove("failure");
+                        row.remove("progress");
+                        persistLocked();
+                        return value(row, "id", "");
+                    }
                 }
             }
             JsonObject row = new JsonObject();
@@ -92,12 +104,86 @@ public final class InitiativeLedgerService {
         }
     }
 
+    /** Rolls one due unfinished daily obligation to its new date without losing its receipt. */
+    public static String rollForwardPending(String keyPrefix, String newKey) {
+        if (keyPrefix == null || keyPrefix.isBlank() || newKey == null || newKey.isBlank()) return null;
+        ensureInitialized();
+        LOCK.lock();
+        try {
+            long now = System.currentTimeMillis();
+            JsonObject candidate = null;
+            JsonObject current = null;
+            for (JsonObject row : objects()) {
+                if (newKey.equals(value(row, "key", ""))) {
+                    String status = value(row, "status", "");
+                    if ("completed".equals(status) || "running".equals(status)
+                            || "queued".equals(status) || "pending".equals(status)
+                            || "failed".equals(status)) { current = row; break; }
+                }
+            }
+            if (current != null) {
+                boolean changed = false;
+                for (JsonObject row : objects()) {
+                    String key = value(row, "key", "");
+                    String status = value(row, "status", "");
+                    if (key.startsWith(keyPrefix + ":") && !newKey.equals(key)
+                            && ("pending".equals(status) || "failed".equals(status))) {
+                        row.addProperty("status", "superseded");
+                        row.addProperty("superseded_by", value(current, "id", ""));
+                        row.addProperty("updated_at", Instant.ofEpochMilli(now).toString());
+                        changed = true;
+                    }
+                }
+                if (changed) persistLocked();
+                return null;
+            }
+            for (JsonObject row : objects()) {
+                String key = value(row, "key", "");
+                String status = value(row, "status", "");
+                if (key.startsWith(keyPrefix + ":") && ("pending".equals(status) || "failed".equals(status))) {
+                    candidate = row;
+                    break;
+                }
+            }
+            if (candidate == null) return null;
+            candidate.addProperty("previous_key", value(candidate, "key", ""));
+            candidate.addProperty("key", newKey);
+            candidate.addProperty("status", "running");
+            candidate.addProperty("updated_at", Instant.ofEpochMilli(now).toString());
+            candidate.addProperty("next_attempt_at", now);
+            candidate.addProperty("attempts", longValue(candidate, "attempts", 0L) + 1L);
+            candidate.remove("failure");
+            candidate.remove("progress");
+            String candidateId = value(candidate, "id", "");
+            for (JsonObject row : objects()) {
+                String key = value(row, "key", "");
+                String status = value(row, "status", "");
+                if (row != candidate && key.startsWith(keyPrefix + ":") && !newKey.equals(key)
+                        && ("pending".equals(status) || "failed".equals(status))) {
+                    row.addProperty("status", "superseded");
+                    row.addProperty("superseded_by", candidateId);
+                    row.addProperty("updated_at", Instant.ofEpochMilli(now).toString());
+                }
+            }
+            persistLocked();
+            return candidateId;
+        } catch (Exception e) {
+            System.err.println("[Ciel Initiative Ledger] Roll-forward failed: " + e.getClass().getSimpleName());
+            return null;
+        } finally { LOCK.unlock(); }
+    }
+
     public static void complete(String id, String result) {
         update(id, "completed", result, 0L);
     }
 
     public static void fail(String id, String reason, long nextAttemptAt) {
         update(id, "failed", reason, nextAttemptAt);
+    }
+
+    /** Keeps a bounded, partially completed initiative active without terminal success. */
+    public static void pending(String id, String progress, long nextAttemptAt) {
+        update(id, "pending", progress, nextAttemptAt);
     }
 
     public static JsonObject snapshot() {
@@ -137,6 +223,7 @@ public final class InitiativeLedgerService {
                 row.addProperty("updated_at", Instant.ofEpochMilli(now).toString());
                 row.addProperty("next_attempt_at", nextAttemptAt);
                 if ("completed".equals(status)) row.addProperty("result", safe(detail, "completed").substring(0, Math.min(1600, safe(detail, "completed").length())));
+                else if ("pending".equals(status)) row.addProperty("progress", safe(detail, "pending").substring(0, Math.min(1600, safe(detail, "pending").length())));
                 else row.addProperty("failure", safe(detail, "unknown failure").substring(0, Math.min(1600, safe(detail, "unknown failure").length())));
                 persistLocked();
                 return;

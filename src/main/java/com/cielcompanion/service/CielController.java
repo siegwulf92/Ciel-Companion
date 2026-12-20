@@ -729,7 +729,8 @@ public class CielController {
                     // to minutes; it is both more accurate and avoids changing
                     // the utterance merely because startup crossed a minute.
                     SpeechService.speakPreformattedWithResult(
-                            "Welcome back, Master. I was offline for " + offlineSeconds + " seconds.",
+                            "Welcome back, Master. I was offline for "
+                                    + WarmReturnDuration.formatEnglishDuration(offlineSeconds) + ".",
                             "warm_boot_return", false, true, warmBootCompletion);
                 } else {
                     List<DialogueLine> warmLines = LineManager.getWarmLoginGreetingLines();

@@ -2,6 +2,7 @@ package com.cielcompanion.service;
 
 import com.cielcompanion.util.ProjectPaths;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonArray;
 import com.google.gson.JsonParser;
 
 import javax.sound.sampled.AudioFileFormat;
@@ -27,25 +28,12 @@ final class FixedLineSpeechCache {
     private FixedLineSpeechCache() {}
 
     static Result tryPlay(String text, String key, String languageCode) {
-        String manifestValue = System.getProperty("ciel.fixedLineCacheManifest", "").trim();
-        if (manifestValue.isBlank()) {
-            String storeValue = System.getProperty("ciel.fixedLineCacheStore", "").trim();
-            if (!storeValue.isBlank()) manifestValue = Path.of(storeValue).resolve("current.json").toString();
-        }
-        if (manifestValue.isBlank() || key == null || text == null) return Result.MISS;
         try {
-            Path root = ProjectPaths.root().toRealPath();
-            Path manifest = containedPath(root, Path.of(manifestValue));
-            if (manifest == null || Files.size(manifest) > MAX_MANIFEST_BYTES) return Result.MISS;
-            JsonObject line = JsonParser.parseString(Files.readString(manifest)).getAsJsonObject();
-            if (!matchesIdentity(line, text, key, languageCode)) return Result.MISS;
-            Path wav = containedPath(root, Path.of(line.get("wav").getAsString()));
-            if (wav == null || Files.size(wav) <= 0 || Files.size(wav) > MAX_WAV_BYTES) return Result.MISS;
+            Path wav = resolveVerifiedWav(text, key, languageCode);
+            if (wav == null) return Result.MISS;
             byte[] bytes = Files.readAllBytes(wav);
-            if (!sha256(bytes).equalsIgnoreCase(line.get("wav_sha256").getAsString())) return Result.MISS;
-            if (!validFormat(bytes, line.get("format").getAsString())) return Result.MISS;
-
-            String identity = key + "\n" + line.get("wav_sha256").getAsString().toLowerCase();
+            String wavHash = sha256(bytes);
+            String identity = key + "\n" + wavHash.toLowerCase();
             if (FINISHED.contains(identity) || !IN_FLIGHT.add(identity)) return Result.DUPLICATE;
             Path verified = Files.createTempFile("ciel-fixed-line-", ".wav");
             try {
@@ -62,6 +50,49 @@ final class FixedLineSpeechCache {
         }
     }
 
+    /** Test-only readback of the exact production manifest/path selector. */
+    static Path resolveVerifiedWavForTests(String text, String key, String languageCode) {
+        try { return resolveVerifiedWav(text, key, languageCode); }
+        catch (Exception ignored) { return null; }
+    }
+
+    private static Path resolveVerifiedWav(String text, String key, String languageCode) throws Exception {
+        // An explicit manifest is authoritative. If it is stale, the store index
+        // is intentionally not consulted implicitly; clear the property to use
+        // the prewarmer's current.json index.
+        String manifestValue = System.getProperty("ciel.fixedLineCacheManifest", "").trim();
+        if (manifestValue.isBlank()) {
+            String storeValue = System.getProperty("ciel.fixedLineCacheStore", "").trim();
+            if (!storeValue.isBlank()) manifestValue = Path.of(storeValue).resolve("current.json").toString();
+        }
+        if (manifestValue.isBlank() || key == null || text == null) return null;
+        Path root = ProjectPaths.root().toRealPath();
+        Path manifest = containedPath(root, Path.of(manifestValue));
+        if (manifest == null || Files.size(manifest) > MAX_MANIFEST_BYTES) return null;
+        JsonObject document = JsonParser.parseString(Files.readString(manifest)).getAsJsonObject();
+        JsonObject line = null;
+        if (document.has("entries") && document.get("entries").isJsonArray()) {
+            JsonArray entries = document.getAsJsonArray("entries");
+            for (int i = 0; i < entries.size(); i++) {
+                if (entries.get(i).isJsonObject()
+                        && matchesIdentity(entries.get(i).getAsJsonObject(), text, key, languageCode)) {
+                    line = entries.get(i).getAsJsonObject();
+                    break;
+                }
+            }
+        } else if (matchesIdentity(document, text, key, languageCode)) {
+            // Backward-compatible single-entry manifest.
+            line = document;
+        }
+        if (line == null || !line.has("wav") || !line.has("wav_sha256") || !line.has("format")) return null;
+        Path wav = containedPath(root, Path.of(line.get("wav").getAsString()));
+        if (wav == null || Files.size(wav) <= 0 || Files.size(wav) > MAX_WAV_BYTES) return null;
+        byte[] bytes = Files.readAllBytes(wav);
+        if (!sha256(bytes).equalsIgnoreCase(line.get("wav_sha256").getAsString())) return null;
+        if (!validFormat(bytes, line.get("format").getAsString())) return null;
+        return wav;
+    }
+
     static void resetForTests() {
         IN_FLIGHT.clear();
         FINISHED.clear();
@@ -76,6 +107,7 @@ final class FixedLineSpeechCache {
                 && line.has("line_id") && key.equals(line.get("line_id").getAsString())
                 && line.has("text") && text.equals(line.get("text").getAsString())
                 && line.has("text_mode") && "phonokana".equals(line.get("text_mode").getAsString())
+                && (!line.has("provider") || "qwen-local".equals(line.get("provider").getAsString()))
                 && line.has("reuse_before_inference") && line.get("reuse_before_inference").getAsBoolean()
                 && line.has("model_sha256") && expectedModel.equalsIgnoreCase(line.get("model_sha256").getAsString())
                 && line.has("reference_sha256") && expectedReference.equalsIgnoreCase(line.get("reference_sha256").getAsString())

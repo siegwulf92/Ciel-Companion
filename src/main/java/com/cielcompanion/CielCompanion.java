@@ -78,6 +78,7 @@ public class CielCompanion {
         // Initialize recovery bookkeeping before heavier services so a boot
         // failure is still visible on the next launch.
         SessionRecoveryService.startup(ProjectPaths.root());
+        InitiativeLedgerService.initialize();
         boolean updateBoot = reportUpdaterStatus();
         
         try {
@@ -178,6 +179,10 @@ public class CielCompanion {
                     // services are bound. It is low-frequency and reuses the
                     // manager's non-blocking ownership/backoff path.
                     KoboldLocalTtsManager.startSupervisor();
+                    // Optional, disabled-by-default fixed-line Shuna prewarm.
+                    // It starts only after core services and the runner
+                    // supervisor are bound; it never blocks startup or plays.
+                    ShunaFixedLinePrewarmer.start();
 
                     System.out.println("Ciel Companion initialized successfully.");
 
@@ -230,6 +235,7 @@ public class CielCompanion {
             if (routerWatchdog != null) routerWatchdog.shutdownNow();
             ApcUpsService.stop();
             SpeechService.cleanup();
+            ShunaFixedLinePrewarmer.stop();
             com.cielcompanion.service.KoboldLocalTtsManager.shutdown();
             
             System.out.println("Ciel Debug: Initiating graceful Swarm shutdown (VRAM Purge)...");
@@ -319,6 +325,7 @@ public class CielCompanion {
         Runnable mainTask = () -> {
             try {
                 if (ApcUpsService.isQuiesced()) return;
+                FixedLineSpeechMaintenance.tick();
                 CielController.checkAndSpeak();
                 DeviceCloseoutService.check();
                 emotionManager.update();

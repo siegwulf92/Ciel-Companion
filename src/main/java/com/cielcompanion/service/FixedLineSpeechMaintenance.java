@@ -1,0 +1,162 @@
+package com.cielcompanion.service;
+
+import com.cielcompanion.memory.stwm.ShortTermMemoryService;
+import com.cielcompanion.service.LineManager.DialogueLine;
+import com.cielcompanion.util.ProjectPaths;
+
+import java.nio.file.Path;
+import java.time.LocalDate;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/** Opt-in daily owner for missing Shuna fixed-line cache entries. */
+public final class FixedLineSpeechMaintenance {
+    private static final AtomicBoolean IN_FLIGHT = new AtomicBoolean();
+    private static volatile LocalDate lastAttemptDate;
+    private static volatile LocalDate lastBlockedDate;
+    private static volatile long lastBlockedAt;
+
+    private FixedLineSpeechMaintenance() { }
+
+    record Readiness(boolean enabled, boolean utilityKnown, boolean onBattery,
+                     boolean media, boolean gaming, boolean speaking, boolean cacheConfigured) { }
+
+    public static void tick() {
+        if (!Settings.isFixedLineMaintenanceEnabled()) return;
+        LocalDate today = LocalDate.now();
+        if (today.equals(lastAttemptDate) || !IN_FLIGHT.compareAndSet(false, true)) return;
+        Readiness readiness = readReadiness();
+        String blocked = blockedReason(readiness);
+        if (blocked != null) {
+            recordBlocked(today, blocked);
+            return;
+        }
+        InitiativeLedgerService.initialize();
+        String dailyKey = "fixed-line-cache-maintenance:" + today;
+        String id = InitiativeLedgerService.rollForwardPending("fixed-line-cache-maintenance", dailyKey);
+        if (id == null) id = InitiativeLedgerService.claim(dailyKey, "tts-cache", "daily Shuna fixed-line upkeep");
+        if (id == null) { IN_FLIGHT.set(false); return; }
+        final String ledgerId = id;
+        lastAttemptDate = today;
+        CompletableFuture.runAsync(() -> {
+            try {
+                Path store = configuredStore();
+                List<DialogueLine> lines = fixedLines();
+                ShunaFixedLinePrewarmer.MaintenanceBatchResult result =
+                        ShunaFixedLinePrewarmer.runBatchForMaintenance(
+                                store, lines, FixedLineSpeechMaintenance::generate,
+                                () -> blockedReason(readReadiness()) == null,
+                                Settings.getFixedLineMaintenanceMaxLines());
+                String detail = "generated=" + result.generated() + "; missing=" + result.initiallyMissing()
+                        + "; pending=" + result.remainingMissing() + "; state=" + result.state();
+                String ledgerState = ledgerState(result);
+                if ("pending".equals(ledgerState)) {
+                    InitiativeLedgerService.pending(ledgerId, detail, System.currentTimeMillis() + 86_400_000L);
+                } else if ("failed".equals(ledgerState)) {
+                    InitiativeLedgerService.fail(ledgerId, detail, System.currentTimeMillis() + 86_400_000L);
+                } else {
+                    InitiativeLedgerService.complete(ledgerId, detail);
+                }
+            } catch (Exception failure) {
+                InitiativeLedgerService.fail(ledgerId, "generation_failed=" + failure.getClass().getSimpleName(),
+                        System.currentTimeMillis() + 86_400_000L);
+            } finally { IN_FLIGHT.set(false); }
+        });
+    }
+
+    private static void recordBlocked(LocalDate today, String blocked) {
+        long now = System.currentTimeMillis();
+        if (today.equals(lastBlockedDate) && now - lastBlockedAt < 900_000L) {
+            IN_FLIGHT.set(false); return;
+        }
+        lastBlockedDate = today; lastBlockedAt = now;
+        InitiativeLedgerService.initialize();
+        String dailyKey = "fixed-line-cache-maintenance:" + today;
+        String id = InitiativeLedgerService.rollForwardPending("fixed-line-cache-maintenance", dailyKey);
+        if (id == null) id = InitiativeLedgerService.claim(dailyKey, "tts-cache", "daily Shuna fixed-line upkeep");
+        if (id != null) InitiativeLedgerService.fail(id, blocked, now + 900_000L);
+        IN_FLIGHT.set(false);
+    }
+
+    private static Readiness readReadiness() {
+        SystemMonitor.SystemMetrics metrics = SystemMonitor.getSystemMetrics();
+        ApcUpsService.Snapshot power = ApcUpsService.readSnapshot();
+        String category = HabitTrackerService.getCurrentCategory();
+        return new Readiness(Settings.isFixedLineMaintenanceEnabled(), power.utilityKnown(), power.onBattery(),
+                metrics.isPlayingMedia() || metrics.isStreaming() || metrics.isInFullScreen()
+                        || "Media".equalsIgnoreCase(category),
+                ShortTermMemoryService.getMemory().isInGamingSession() || "Gaming".equalsIgnoreCase(category),
+                SpeechService.isActivelySpeaking(), !configuredDirectory().isBlank());
+    }
+
+    static String blockedReason(Readiness readiness) {
+        if (!readiness.enabled()) return "disabled";
+        if (!readiness.cacheConfigured()) return "cache-store-unconfigured";
+        if (!readiness.utilityKnown()) return "power-unknown";
+        if (readiness.onBattery()) return "on-battery";
+        if (readiness.media()) return "media-active";
+        if (readiness.gaming()) return "gaming-active";
+        if (readiness.speaking()) return "speech-active";
+        return null;
+    }
+
+    static String ledgerState(ShunaFixedLinePrewarmer.MaintenanceBatchResult result) {
+        if (result == null || "invalid-limit".equals(result.state()) || result.state().startsWith("failed")
+                || "generation-failed".equals(result.state()) || result.state().startsWith("deferred")) return "failed";
+        if (result.remainingMissing() > 0) return "pending";
+        return "completed";
+    }
+
+    private static Path configuredStore() {
+        Path root = ProjectPaths.root().toAbsolutePath().normalize();
+        Path store = root.resolve(configuredDirectory()).normalize();
+        if (!store.startsWith(root) || store.equals(root)) throw new IllegalStateException("cache store outside project");
+        return store;
+    }
+
+    private static String configuredDirectory() { return Settings.getFixedLineCacheDirectory(); }
+
+    private static List<DialogueLine> fixedLines() {
+        List<DialogueLine> lines = new ArrayList<>();
+        add(lines, LineManager.getBootGreetingLines());
+        add(lines, LineManager.getLoginGreetingLines());
+        add(lines, LineManager.getWarmLoginGreetingLines());
+        lines.add(new DialogueLine("warm_login_fallback", "Welcome back, Master."));
+        return lines;
+    }
+
+    private static void add(List<DialogueLine> target, List<DialogueLine> source) {
+        if (source != null) source.stream().filter(line -> line != null && line.key() != null).forEach(target::add);
+    }
+
+    private static byte[] generate(String text) {
+        return KoboldLocalTtsService.generateWav(text);
+    }
+
+    static MaintenanceResult planForTests(List<DialogueLine> lines, java.util.Set<String> cached, int limit,
+                                          java.util.function.BiFunction<DialogueLine, Path, Boolean> generator) throws Exception {
+        int missing = 0, generated = 0, deferred = 0;
+        Path scratch = java.nio.file.Files.createTempDirectory("ciel-fixed-line-plan-");
+        try {
+            for (DialogueLine line : lines) {
+                if (line == null || line.key() == null || line.text() == null || line.text().isBlank()) continue;
+                if (cached.contains(line.key())) continue;
+                missing++;
+                if (generated >= limit) { deferred++; continue; }
+                if (Boolean.TRUE.equals(generator.apply(line, scratch.resolve(line.key() + ".wav")))) generated++;
+                else deferred++;
+            }
+            return new MaintenanceResult(generated, missing, deferred);
+        } finally {
+            try (var walk = java.nio.file.Files.walk(scratch)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(path -> {
+                    try { java.nio.file.Files.deleteIfExists(path); } catch (Exception ignored) { }
+                });
+            }
+        }
+    }
+
+    record MaintenanceResult(int generated, int missing, int deferred) { }
+}

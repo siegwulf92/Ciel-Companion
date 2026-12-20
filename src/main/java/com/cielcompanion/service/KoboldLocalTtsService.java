@@ -30,13 +30,33 @@ public final class KoboldLocalTtsService {
     }
 
     public static boolean speak(String text) {
-        if (!isConfigured() || text == null || text.isBlank()) return false;
+        Path wav = null;
+        try {
+            byte[] audio = generateWav(text);
+            if (audio == null) return false;
+            Files.createDirectories(Path.of(".local"));
+            wav = Path.of(".local", "qwen-local-" + UUID.randomUUID() + ".wav");
+            Files.write(wav, audio);
+            boolean played = AzureSpeechService.playProviderWavFile(wav.toFile(), "QwenLocal", false, text);
+            System.out.println("[Local Qwen TTS] " + (played ? "completed" : "failed") + " voice="
+                    + Settings.getLocalTtsReferenceFileName());
+            return played;
+        } catch (Exception failure) {
+            System.out.println("[Local Qwen TTS] Failed reason=" + failure.getClass().getSimpleName());
+            return false;
+        } finally {
+            if (wav != null) try { Files.deleteIfExists(wav); } catch (Exception ignored) { wav.toFile().deleteOnExit(); }
+        }
+    }
+
+    /** Generate validated local WAV bytes without playing them. */
+    static byte[] generateWav(String text) {
+        if (!isConfigured() || text == null || text.isBlank()) return null;
         if (!KoboldLocalTtsManager.requestReady()) {
             System.out.println("[Local Qwen TTS] skipped reason=runner-not-ready");
-            return false;
+            return null;
         }
         HttpURLConnection connection = null;
-        Path wav = null;
         try {
             URI endpoint = URI.create(Settings.getLocalTtsKoboldEndpoint().replaceAll("/+$", "") + "/v1/audio/speech");
             connection = (HttpURLConnection) endpoint.toURL().openConnection();
@@ -62,20 +82,13 @@ public final class KoboldLocalTtsService {
             byte[] audio = response == null ? new byte[0] : readAll(response);
             if (status < 200 || status >= 300 || audio.length < 64) {
                 System.out.println("[Local Qwen TTS] Failed status=" + status + " reason=empty-or-http");
-                return false;
+                return null;
             }
-            Files.createDirectories(Path.of(".local"));
-            wav = Path.of(".local", "qwen-local-" + UUID.randomUUID() + ".wav");
-            Files.write(wav, audio);
-            boolean played = AzureSpeechService.playProviderWavFile(wav.toFile(), "QwenLocal", false, text);
-            System.out.println("[Local Qwen TTS] " + (played ? "completed" : "failed") + " voice="
-                    + Settings.getLocalTtsReferenceFileName());
-            return played;
+            return audio;
         } catch (Exception failure) {
             System.out.println("[Local Qwen TTS] Failed reason=" + failure.getClass().getSimpleName());
-            return false;
+            return null;
         } finally {
-            if (wav != null) try { Files.deleteIfExists(wav); } catch (Exception ignored) { wav.toFile().deleteOnExit(); }
             if (connection != null) connection.disconnect();
         }
     }
