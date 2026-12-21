@@ -88,7 +88,7 @@ public final class FixedLineSpeechCacheRegression {
                 throw new AssertionError("default voice_cache/Shuna root was not readable by the cache path: " + defaultHit);
             }
 
-            Path outside = root.getParent().resolve("ciel-fixed-cache-outside-sentinel.txt");
+            Path outside = Files.createTempFile(root.getParent(), "ciel-fixed-cache-outside-sentinel-", ".txt");
             Files.writeString(outside, "sentinel", StandardCharsets.UTF_8);
             try {
                 System.clearProperty(names[0]);
