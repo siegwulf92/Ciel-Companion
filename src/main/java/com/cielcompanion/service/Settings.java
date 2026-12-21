@@ -370,7 +370,7 @@ public class Settings {
             FIXED_LINE_MAINTENANCE_ENABLED = Boolean.parseBoolean(props.getProperty(
                     "ciel.fixedLineCache.maintenanceEnabled", "false"));
             FIXED_LINE_CACHE_DIRECTORY = props.getProperty(
-                    "ciel.fixedLineCache.directory", ".local/shuna-fixed-lines").trim();
+                    "ciel.fixedLineCache.directory", "voice_cache/Shuna").trim();
             FIXED_LINE_MAINTENANCE_MAX_LINES = (int) parseLong(props.getProperty(
                     "ciel.fixedLineCache.maintenanceMaxLines", "2"), 2L, 1L, 4L);
 

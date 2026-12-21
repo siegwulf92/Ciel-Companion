@@ -63,6 +63,10 @@ final class FixedLineSpeechCache {
         String manifestValue = System.getProperty("ciel.fixedLineCacheManifest", "").trim();
         if (manifestValue.isBlank()) {
             String storeValue = System.getProperty("ciel.fixedLineCacheStore", "").trim();
+            if (storeValue.isBlank()) {
+                String configuredDirectory = Settings.getFixedLineCacheDirectory();
+                if (configuredDirectory != null) storeValue = configuredDirectory.trim();
+            }
             if (!storeValue.isBlank()) manifestValue = Path.of(storeValue).resolve("current.json").toString();
         }
         if (manifestValue.isBlank() || key == null || text == null) return null;

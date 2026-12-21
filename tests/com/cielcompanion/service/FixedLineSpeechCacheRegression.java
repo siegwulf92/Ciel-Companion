@@ -64,6 +64,18 @@ public final class FixedLineSpeechCacheRegression {
                         + first + " duplicate=" + duplicate + " clips=" + SilentMixerProvider.getStartedClips());
             }
 
+            // The default writer and reader roots must agree without an external
+            // store property. Explicit properties remain supported for overrides.
+            Path defaultStore = com.cielcompanion.util.ProjectPaths.root().resolve(Path.of("voice_cache", "Shuna"));
+            FixedLineSpeechCacheStore.ingest(manifestPath, defaultStore);
+            System.clearProperty(names[0]);
+            System.clearProperty(names[1]);
+            Path defaultHit = FixedLineSpeechCache.resolveVerifiedWavForTests(TEXT, "warm_boot_return", "ja-JP");
+            if (defaultHit == null || !defaultHit.toAbsolutePath().normalize().startsWith(defaultStore.toAbsolutePath().normalize())) {
+                throw new AssertionError("default voice_cache/Shuna root was not readable by the cache path: " + defaultHit);
+            }
+            deleteTree(defaultStore);
+
             System.setProperty(names[2], "wrong-voice");
             if (FixedLineSpeechCache.tryPlay(TEXT, "wrong-identity", "ja-JP") != FixedLineSpeechCache.Result.MISS) {
                 throw new AssertionError("wrong voice identity was accepted");
@@ -89,6 +101,15 @@ public final class FixedLineSpeechCacheRegression {
                 if (prior[i] == null) System.clearProperty(names[i]); else System.setProperty(names[i], prior[i]);
             }
             if (priorHome == null) System.clearProperty("user.home"); else System.setProperty("user.home", priorHome);
+        }
+    }
+
+    private static void deleteTree(Path root) throws Exception {
+        if (!Files.exists(root)) return;
+        try (var walk = Files.walk(root)) {
+            walk.sorted(java.util.Comparator.reverseOrder()).forEach(path -> {
+                try { Files.deleteIfExists(path); } catch (Exception e) { throw new RuntimeException(e); }
+            });
         }
     }
 }
