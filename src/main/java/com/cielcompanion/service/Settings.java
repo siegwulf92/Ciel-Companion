@@ -46,6 +46,9 @@ public class Settings {
     private static String LOCAL_TTS_REFERENCE_SHA256;
     private static int LOCAL_TTS_RATE;
     private static boolean LOCAL_TTS_FALLBACK_BEFORE_AZURE;
+    private static boolean FIXED_LINE_MAINTENANCE_ENABLED;
+    private static String FIXED_LINE_CACHE_DIRECTORY;
+    private static int FIXED_LINE_MAINTENANCE_MAX_LINES;
 
     private static String VOICE_NAME_HINT;
     private static String VOICE_LANGUAGE_CODE;
@@ -364,6 +367,12 @@ public class Settings {
             LOCAL_TTS_RATE = (int) parseLong(props.getProperty("ciel.localTts.rate", "0"), 0L, -10L, 10L);
             LOCAL_TTS_FALLBACK_BEFORE_AZURE = Boolean.parseBoolean(props.getProperty(
                     "ciel.localTts.fallbackBeforeAzure", Boolean.toString(!RuntimeProfile.isPublicBuild())));
+            FIXED_LINE_MAINTENANCE_ENABLED = Boolean.parseBoolean(props.getProperty(
+                    "ciel.fixedLineCache.maintenanceEnabled", "false"));
+            FIXED_LINE_CACHE_DIRECTORY = props.getProperty(
+                    "ciel.fixedLineCache.directory", "voice_cache/Shuna").trim();
+            FIXED_LINE_MAINTENANCE_MAX_LINES = (int) parseLong(props.getProperty(
+                    "ciel.fixedLineCache.maintenanceMaxLines", "2"), 2L, 1L, 4L);
 
             // Accept both the documented lowercase property and the
             // conventional uppercase secret-file name. Environment wins.
@@ -510,6 +519,9 @@ public class Settings {
     public static String getLocalTtsReferenceSha256() { return LOCAL_TTS_REFERENCE_SHA256; }
     public static int getLocalTtsRate() { return LOCAL_TTS_RATE; }
     public static boolean isLocalTtsFallbackBeforeAzure() { return LOCAL_TTS_FALLBACK_BEFORE_AZURE; }
+    public static boolean isFixedLineMaintenanceEnabled() { return FIXED_LINE_MAINTENANCE_ENABLED; }
+    public static String getFixedLineCacheDirectory() { return FIXED_LINE_CACHE_DIRECTORY; }
+    public static int getFixedLineMaintenanceMaxLines() { return FIXED_LINE_MAINTENANCE_MAX_LINES; }
     public static String getVoiceLanguageCode() { return VOICE_LANGUAGE_CODE; }
     public static int getTtsRate() { return TTS_RATE; }
     public static int getTtsRateAnnoyed() { return TTS_RATE_ANNOYED; }

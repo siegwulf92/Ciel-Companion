@@ -4,37 +4,50 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import silent.SilentMixerProvider;
 
+import javax.sound.sampled.AudioFileFormat;
+import javax.sound.sampled.AudioFormat;
+import javax.sound.sampled.AudioInputStream;
+import javax.sound.sampled.AudioSystem;
 import java.lang.reflect.Method;
+import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.util.HexFormat;
 
 /** Production SpeechService call-path test with no runner, cloud, or physical audio. */
 public final class FixedLineSpeechCacheRegression {
     private static final String TEXT = "ウェルカム バック。エヴリスィング イズ レディ、ジャスト ハウ ユー ライク イット。シャル ウィー。";
-    private static final Path SOURCE_WAV = Path.of("C:\\Ciel Companion\\.local\\voice-clone-lab\\outputs\\phonokana-live-test2.wav");
 
     public static void main(String[] args) throws Exception {
-        Path home = Files.createTempDirectory("ciel-fixed-cache-home-");
+        Path root = requireOwnedTempRoot();
+        Path home = root.resolve("user-home");
+        Files.createDirectories(home);
         String priorHome = System.getProperty("user.home");
         String[] names = {"ciel.fixedLineCacheManifest", "ciel.fixedLineCacheStore", "ciel.fixedLineCache.voiceId",
                 "ciel.fixedLineCache.modelSha256", "ciel.fixedLineCache.referenceSha256"};
         String[] prior = new String[names.length];
         try {
+            if (!root.equals(com.cielcompanion.util.ProjectPaths.root())) {
+                throw new AssertionError("ProjectPaths root was not the exclusively-created test root");
+            }
             System.setProperty("user.home", home.toString());
             Files.createDirectories(home.resolve(".cielcompanion"));
             Files.writeString(home.resolve(".cielcompanion/profile.properties"),
                     "ciel.tts.primaryProvider=breeze\n", StandardCharsets.UTF_8);
             Settings.initialize();
-            Path fixtureDir = Path.of("target", "fixed-line-fixture").toAbsolutePath().normalize();
+            Path fixtureDir = root.resolve("fixture").normalize();
             Files.createDirectories(fixtureDir);
-            Files.copy(SOURCE_WAV, fixtureDir.resolve("warm_boot_return.wav"), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            Path sourceWav = fixtureDir.resolve("warm_boot_return.wav");
+            writeSyntheticWav(sourceWav);
+            String wavHash = sha256(sourceWav);
             JsonObject manifest = new JsonObject();
             manifest.addProperty("voice_id", "shuna-qwen-phonokana");
             manifest.addProperty("line_id", "warm_boot_return");
             manifest.addProperty("text", TEXT);
-            manifest.addProperty("wav", fixtureDir.resolve("warm_boot_return.wav").toString());
-            manifest.addProperty("wav_sha256", "8ACBE381F33E36C7493699EA1F460673391061AAF8937A984A1E8CA06AE5EF69");
+            manifest.addProperty("wav", sourceWav.toString());
+            manifest.addProperty("wav_sha256", wavHash);
             manifest.addProperty("format", "PCM16 mono 24000 Hz");
             manifest.addProperty("model_sha256", "92641A8022D521EFD79A5DB45E952589B3F2B781680F9ABFCF26F075D37B86C6");
             manifest.addProperty("reference_sha256", "D268CEDAB88BCC81A04EE9DFE5BEC563C7FEB7622E4311CF260B28E248229D0E");
@@ -64,6 +77,33 @@ public final class FixedLineSpeechCacheRegression {
                         + first + " duplicate=" + duplicate + " clips=" + SilentMixerProvider.getStartedClips());
             }
 
+            // The default writer and reader roots must agree without an external
+            // store property. Explicit properties remain supported for overrides.
+            Path defaultStore = com.cielcompanion.util.ProjectPaths.root().resolve(Path.of("voice_cache", "Shuna"));
+            FixedLineSpeechCacheStore.ingest(manifestPath, defaultStore);
+            System.clearProperty(names[0]);
+            System.clearProperty(names[1]);
+            Path defaultHit = FixedLineSpeechCache.resolveVerifiedWavForTests(TEXT, "warm_boot_return", "ja-JP");
+            if (defaultHit == null || !defaultHit.toAbsolutePath().normalize().startsWith(defaultStore.toAbsolutePath().normalize())) {
+                throw new AssertionError("default voice_cache/Shuna root was not readable by the cache path: " + defaultHit);
+            }
+
+            Path outside = Files.createTempFile(root.getParent(), "ciel-fixed-cache-outside-sentinel-", ".txt");
+            Files.writeString(outside, "sentinel", StandardCharsets.UTF_8);
+            try {
+                System.clearProperty(names[0]);
+                System.setProperty(names[1], outside.toString());
+                if (FixedLineSpeechCache.resolveVerifiedWavForTests(TEXT, "warm_boot_return", "ja-JP") != null) {
+                    throw new AssertionError("outside cache root was accepted");
+                }
+                if (!"sentinel".equals(Files.readString(outside, StandardCharsets.UTF_8))) {
+                    throw new AssertionError("outside sentinel changed");
+                }
+            } finally {
+                System.clearProperty(names[1]);
+                Files.deleteIfExists(outside);
+            }
+
             System.setProperty(names[2], "wrong-voice");
             if (FixedLineSpeechCache.tryPlay(TEXT, "wrong-identity", "ja-JP") != FixedLineSpeechCache.Result.MISS) {
                 throw new AssertionError("wrong voice identity was accepted");
@@ -90,5 +130,32 @@ public final class FixedLineSpeechCacheRegression {
             }
             if (priorHome == null) System.clearProperty("user.home"); else System.setProperty("user.home", priorHome);
         }
+    }
+
+    private static Path requireOwnedTempRoot() throws Exception {
+        String configured = System.getProperty("ciel.root", "").trim();
+        if (configured.isBlank()) throw new AssertionError("-Dciel.root must point to a fresh temp test root");
+        Path root = Path.of(configured).toAbsolutePath().normalize();
+        Path temp = Path.of(System.getProperty("java.io.tmpdir")).toRealPath();
+        if (!root.getParent().equals(temp)
+                || root.getFileName() == null
+                || !root.getFileName().toString().startsWith("ciel-fixed-cache-root-")) {
+            throw new AssertionError("ciel.root is not an exclusively-created temp root: " + root);
+        }
+        if (Files.exists(root)) throw new AssertionError("test root must not exist before the regression starts: " + root);
+        Files.createDirectory(root);
+        return root;
+    }
+
+    private static void writeSyntheticWav(Path target) throws Exception {
+        AudioFormat format = new AudioFormat(24_000f, 16, 1, true, false);
+        byte[] pcm = new byte[24_000 / 10 * 2];
+        try (AudioInputStream stream = new AudioInputStream(new ByteArrayInputStream(pcm), format, pcm.length / 2L)) {
+            AudioSystem.write(stream, AudioFileFormat.Type.WAVE, target.toFile());
+        }
+    }
+
+    private static String sha256(Path file) throws Exception {
+        return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(file)));
     }
 }
