@@ -103,9 +103,12 @@ final class FixedLineSpeechCache {
     }
 
     private static boolean matchesIdentity(JsonObject line, String text, String key, String languageCode) {
-        String expectedVoice = System.getProperty("ciel.fixedLineCache.voiceId", "").trim();
-        String expectedModel = System.getProperty("ciel.fixedLineCache.modelSha256", "").trim();
-        String expectedReference = System.getProperty("ciel.fixedLineCache.referenceSha256", "").trim();
+        String expectedVoice = configuredIdentity(System.getProperty("ciel.fixedLineCache.voiceId", ""),
+                Settings.getFixedLineCacheVoiceId());
+        String expectedModel = configuredIdentity(System.getProperty("ciel.fixedLineCache.modelSha256", ""),
+                Settings.getLocalTtsKoboldModelSha256());
+        String expectedReference = configuredIdentity(System.getProperty("ciel.fixedLineCache.referenceSha256", ""),
+                Settings.getLocalTtsReferenceSha256());
         return !expectedVoice.isBlank() && !expectedModel.isBlank() && !expectedReference.isBlank()
                 && line.has("voice_id") && expectedVoice.equals(line.get("voice_id").getAsString())
                 && line.has("line_id") && key.equals(line.get("line_id").getAsString())
@@ -116,6 +119,11 @@ final class FixedLineSpeechCache {
                 && line.has("model_sha256") && expectedModel.equalsIgnoreCase(line.get("model_sha256").getAsString())
                 && line.has("reference_sha256") && expectedReference.equalsIgnoreCase(line.get("reference_sha256").getAsString())
                 && (!line.has("language") || languageCode == null || languageCode.equalsIgnoreCase(line.get("language").getAsString()));
+    }
+
+    private static String configuredIdentity(String override, String profileValue) {
+        String value = override == null ? "" : override.trim();
+        return value.isBlank() ? (profileValue == null ? "" : profileValue.trim()) : value;
     }
 
     private static Path containedPath(Path root, Path requested) throws IOException {

@@ -2,8 +2,6 @@ package com.cielcompanion.service;
 
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
-import silent.SilentMixerProvider;
-
 import javax.sound.sampled.AudioFileFormat;
 import javax.sound.sampled.AudioFormat;
 import javax.sound.sampled.AudioInputStream;
@@ -15,6 +13,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.util.HexFormat;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /** Production SpeechService call-path test with no runner, cloud, or physical audio. */
 public final class FixedLineSpeechCacheRegression {
@@ -35,7 +34,11 @@ public final class FixedLineSpeechCacheRegression {
             System.setProperty("user.home", home.toString());
             Files.createDirectories(home.resolve(".cielcompanion"));
             Files.writeString(home.resolve(".cielcompanion/profile.properties"),
-                    "ciel.tts.primaryProvider=breeze\n", StandardCharsets.UTF_8);
+                    "ciel.tts.primaryProvider=breeze\n"
+                            + "ciel.fixedLineCache.voiceId=shuna-qwen-phonokana\n"
+                            + "ciel.localTts.koboldModelSha256=92641A8022D521EFD79A5DB45E952589B3F2B781680F9ABFCF26F075D37B86C6\n"
+                            + "ciel.localTts.referenceSha256=D268CEDAB88BCC81A04EE9DFE5BEC563C7FEB7622E4311CF260B28E248229D0E\n",
+                    StandardCharsets.UTF_8);
             Settings.initialize();
             Path fixtureDir = root.resolve("fixture").normalize();
             Files.createDirectories(fixtureDir);
@@ -59,10 +62,19 @@ public final class FixedLineSpeechCacheRegression {
             FixedLineSpeechCacheStore.ingest(manifestPath, store);
             System.clearProperty(names[0]);
             System.setProperty(names[1], store.toString());
-            System.setProperty(names[2], "shuna-qwen-phonokana");
-            System.setProperty(names[3], "92641A8022D521EFD79A5DB45E952589B3F2B781680F9ABFCF26F075D37B86C6");
-            System.setProperty(names[4], "D268CEDAB88BCC81A04EE9DFE5BEC563C7FEB7622E4311CF260B28E248229D0E");
+            // Profile-backed identity must work without -D overrides so the
+            // installed cache consumer can serve a desktop clip before any
+            // local runner is ready.
+            System.clearProperty(names[2]);
+            System.clearProperty(names[3]);
+            System.clearProperty(names[4]);
             FixedLineSpeechCache.resetForTests();
+            AtomicInteger sinkCalls = new AtomicInteger();
+            AzureSpeechService.setProviderOutputSinkForTests((file, key, speechText) -> {
+                if (file == null || !file.isFile()) throw new AssertionError("cache sink received no WAV");
+                sinkCalls.incrementAndGet();
+                return true;
+            });
 
             Method execute = SpeechService.class.getDeclaredMethod("executeSpeechBlocking",
                     String.class, String.class, int.class, String.class, String.class,
@@ -72,10 +84,16 @@ public final class FixedLineSpeechCacheRegression {
                     "default", "+0%", "ja-JP", 0L, false);
             boolean duplicate = (Boolean) execute.invoke(null, TEXT, "warm_boot_return", 0,
                     "default", "+0%", "ja-JP", 0L, false);
-            if (!first || !duplicate || SilentMixerProvider.getStartedClips() != 1) {
+            if (!first || !duplicate || sinkCalls.get() != 1) {
                 throw new AssertionError("valid fixed line did not deliver exactly once: first="
-                        + first + " duplicate=" + duplicate + " clips=" + SilentMixerProvider.getStartedClips());
+                        + first + " duplicate=" + duplicate + " sinkCalls=" + sinkCalls.get());
             }
+
+            // Explicit -D identity remains an override for diagnostics and
+            // isolated operators, but is not required by normal startup.
+            System.setProperty(names[2], "shuna-qwen-phonokana");
+            System.setProperty(names[3], "92641A8022D521EFD79A5DB45E952589B3F2B781680F9ABFCF26F075D37B86C6");
+            System.setProperty(names[4], "D268CEDAB88BCC81A04EE9DFE5BEC563C7FEB7622E4311CF260B28E248229D0E");
 
             // The default writer and reader roots must agree without an external
             // store property. Explicit properties remain supported for overrides.
@@ -125,6 +143,7 @@ public final class FixedLineSpeechCacheRegression {
             }
             System.out.println("PASS: production cache-first path delivered one valid clip; duplicate, identity, and hash controls were rejected safely");
         } finally {
+            AzureSpeechService.clearProviderOutputSinkForTests();
             for (int i = 0; i < names.length; i++) {
                 if (prior[i] == null) System.clearProperty(names[i]); else System.setProperty(names[i], prior[i]);
             }
