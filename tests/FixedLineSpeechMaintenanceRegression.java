@@ -4,6 +4,7 @@ import com.cielcompanion.service.LineManager.DialogueLine;
 import com.cielcompanion.service.ShunaFixedLinePrewarmer.MaintenanceBatchResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
@@ -22,9 +23,37 @@ public final class FixedLineSpeechMaintenanceRegression {
             catch (Exception failure) { return false; }
         });
         require(bounded.generated() == 2 && bounded.missing() == 2 && bounded.deferred() == 0, "bounded batch failed");
+        var remaining = new HashSet<String>();
+        var first = FixedLineSpeechMaintenance.planForTests(lines, Set.of(), 2, (line, path) -> {
+            remaining.add(line.key());
+            return true;
+        });
+        require(first.generated() == 2 && first.deferred() == 1, "first same-day batch did not remain bounded");
+        var second = FixedLineSpeechMaintenance.planForTests(lines, remaining, 2, (line, path) -> {
+            remaining.add(line.key());
+            return true;
+        });
+        require(second.generated() == 1 && second.missing() == 1 && second.deferred() == 0,
+                "second same-day batch did not resume only remaining work");
+        require(remaining.size() == 3, "same-day batches duplicated or lost a line");
         require("pending".equals(FixedLineSpeechMaintenance.ledgerState(new MaintenanceBatchResult(2, 5, 3, "pending"))), "partial batch became terminal");
         require("completed".equals(FixedLineSpeechMaintenance.ledgerState(new MaintenanceBatchResult(2, 2, 0, "noop"))), "complete batch not terminal");
         require("failed".equals(FixedLineSpeechMaintenance.ledgerState(new MaintenanceBatchResult(0, 0, 0, "invalid-limit"))), "invalid batch became terminal");
+        long now = System.currentTimeMillis();
+        long retry = FixedLineSpeechMaintenance.nextCheckAfter(java.time.LocalDate.now(), now,
+                "pending", 3);
+        require(retry >= now + 15 * 60 * 1000L, "partial batch did not receive bounded retry delay");
+        long tomorrow = FixedLineSpeechMaintenance.nextCheckAfter(java.time.LocalDate.now(), now,
+                "completed", 0);
+        require(tomorrow > now && tomorrow <= now + 25 * 60 * 60 * 1000L,
+                "completed batch did not roll to next local day");
+        long failedRetry = FixedLineSpeechMaintenance.nextCheckAfter(java.time.LocalDate.now(), now,
+                "failed", 0);
+        require(failedRetry >= now + 15 * 60 * 1000L, "failed batch retried too quickly");
+        require(FixedLineSpeechMaintenance.blockedRetryDelay("power-unknown") <= 60 * 1000L,
+                "unknown power retry exceeded one minute");
+        require(FixedLineSpeechMaintenance.blockedRetryDelay("media-active") >= 15 * 60 * 1000L,
+                "media guard retry was shortened");
         System.out.println("FixedLineSpeechMaintenanceRegression: PASS");
     }
     private static void require(boolean value, String message) { if (!value) throw new AssertionError(message); }
