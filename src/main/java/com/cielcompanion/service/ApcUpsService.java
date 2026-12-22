@@ -20,6 +20,7 @@ import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
+import java.time.format.ResolverStyle;
 import java.util.List;
 import java.util.OptionalInt;
 import java.util.OptionalLong;
@@ -41,9 +42,9 @@ public final class ApcUpsService {
     private static final DateTimeFormatter FILE_STAMP = DateTimeFormatter.ofPattern(
             "yyyyMMdd-HHmmss").withZone(ZoneId.systemDefault());
     private static final DateTimeFormatter POWERCHUTE_STATUS_TIME =
-            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss,SSS");
+            DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss,SSS").withResolverStyle(ResolverStyle.STRICT);
     private static final DateTimeFormatter POWERCHUTE_DATA_TIME =
-            DateTimeFormatter.ofPattern("M/d/yyyy HH:mm:ss");
+            DateTimeFormatter.ofPattern("M/d/uuuu HH:mm:ss").withResolverStyle(ResolverStyle.STRICT);
     private static final Pattern STATUS_TIME = Pattern.compile(
             "^(\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2},\\d{3})");
     private static final Object LOCK = new Object();
@@ -437,22 +438,14 @@ public final class ApcUpsService {
         return value != null && value.isPresent() ? Long.toString(value.getAsLong()) : "unknown";
     }
 
-    private static boolean isFresh(Path path) {
-        try {
-            if (!Files.isRegularFile(path)) return false;
-            long age = Math.max(0L, System.currentTimeMillis() - Files.getLastModifiedTime(path).toMillis());
-            return age <= Settings.getUpsStatusFreshSeconds() * 1000L;
-        } catch (IOException e) { return false; }
-    }
-
     /** Freshness is based on the timestamp of the actual UPS event, never on
      * an unrelated write elsewhere in PowerChute's log file. */
     private static boolean isFreshEvent(Instant eventAt) {
         if (eventAt == null) return false;
         long age = java.time.Duration.between(eventAt, Instant.now()).toMillis();
         long maxAge = Settings.getUpsStatusFreshSeconds() * 1000L;
-        // A clock-skewed future record is not current evidence either.
-        return age >= -300_000L && age <= maxAge;
+        // Any future event is not current evidence; fail closed on clock skew.
+        return age >= 0L && age <= maxAge;
     }
 
     private static Instant parseStatusTimestamp(String line) {

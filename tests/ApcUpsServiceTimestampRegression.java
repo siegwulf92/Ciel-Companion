@@ -10,9 +10,9 @@ import java.util.List;
 
 /** Focused reflection regression against the isolated ApcUpsService candidate. */
 public final class ApcUpsServiceTimestampRegression {
-    private static final DateTimeFormatter STATUS = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss,SSS")
+    private static final DateTimeFormatter STATUS = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss,SSS")
             .withZone(ZoneId.systemDefault());
-    private static final DateTimeFormatter DATA = DateTimeFormatter.ofPattern("M/d/yyyy HH:mm:ss")
+    private static final DateTimeFormatter DATA = DateTimeFormatter.ofPattern("M/d/uuuu HH:mm:ss")
             .withZone(ZoneId.systemDefault());
 
     private static void check(boolean value, String message) {
@@ -61,6 +61,18 @@ public final class ApcUpsServiceTimestampRegression {
         Object stale = invoke(service, "readStatusSignal", new Class<?>[] { Path.class }, staleStatus);
         check(!bool(stale, "known"), "stale StatusRegister inherited a fresh file mtime");
 
+        Path futureStatus = Files.createTempFile("apc-status-future-", ".log");
+        Files.writeString(futureStatus, statusLine(now.plusSeconds(30), 16, "0x10") + "\n",
+                StandardCharsets.UTF_8);
+        check(!bool(invoke(service, "readStatusSignal", new Class<?>[] { Path.class }, futureStatus), "known"),
+                "future StatusRegister was accepted");
+
+        Path malformedStatus = Files.createTempFile("apc-status-malformed-", ".log");
+        Files.writeString(malformedStatus, "2026-02-30 12:00:00,000 [device.StatusRegister] 16 0x10\n",
+                StandardCharsets.UTF_8);
+        check(!bool(invoke(service, "readStatusSignal", new Class<?>[] { Path.class }, malformedStatus), "known"),
+                "impossible StatusRegister date was accepted");
+
         // Current online and battery records remain individually meaningful.
         Path onlineData = Files.createTempFile("apc-data-online-", ".log");
         Files.write(onlineData, List.of("Date and Time\tA\tB\tInput", dataLine(now, "119.0")),
@@ -75,6 +87,8 @@ public final class ApcUpsServiceTimestampRegression {
         check(bool(battery, "known") && bool(battery, "onBattery"), "fresh battery DataLog was not protected");
 
         Files.deleteIfExists(staleStatus);
+        Files.deleteIfExists(futureStatus);
+        Files.deleteIfExists(malformedStatus);
         Files.deleteIfExists(onlineData);
         Files.deleteIfExists(batteryData);
         System.out.println("ApcUpsService timestamp regression passed: stale mtime, fresh utility, and fresh battery.");
