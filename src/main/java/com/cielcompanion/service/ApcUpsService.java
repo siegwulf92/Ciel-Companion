@@ -16,8 +16,11 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
+import java.time.format.ResolverStyle;
 import java.util.List;
 import java.util.OptionalInt;
 import java.util.OptionalLong;
@@ -38,6 +41,12 @@ public final class ApcUpsService {
             "StatusRegister.*?\\b(\\d+)\\s+0x([0-9a-f]+)", Pattern.CASE_INSENSITIVE);
     private static final DateTimeFormatter FILE_STAMP = DateTimeFormatter.ofPattern(
             "yyyyMMdd-HHmmss").withZone(ZoneId.systemDefault());
+    private static final DateTimeFormatter POWERCHUTE_STATUS_TIME =
+            DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss,SSS").withResolverStyle(ResolverStyle.STRICT);
+    private static final DateTimeFormatter POWERCHUTE_DATA_TIME =
+            DateTimeFormatter.ofPattern("M/d/uuuu HH:mm:ss").withResolverStyle(ResolverStyle.STRICT);
+    private static final Pattern STATUS_TIME = Pattern.compile(
+            "^(\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2},\\d{3})");
     private static final Object LOCK = new Object();
     private static volatile boolean started;
     private static volatile boolean quiesced;
@@ -356,16 +365,18 @@ public final class ApcUpsService {
     }
 
     private static StatusSignal readStatusSignal(Path path) {
-        if (!isFresh(path)) return new StatusSignal(false, false);
+        if (!Files.isRegularFile(path)) return new StatusSignal(false, false);
         try {
             List<String> lines = readTailLines(path, 128 * 1024);
             for (int i = lines.size() - 1; i >= 0; i--) {
                 String line = lines.get(i);
                 Matcher m = STATUS_REGISTER.matcher(line);
                 if (m.find()) {
+                    Instant eventAt = parseStatusTimestamp(line);
+                    if (!isFreshEvent(eventAt)) return new StatusSignal(false, false, eventAt);
                     int value = Integer.parseInt(m.group(1));
                     int hex = Integer.parseInt(m.group(2), 16);
-                    return new StatusSignal(true, (hex & 0x10) != 0 || (value & 0x10) != 0);
+                    return new StatusSignal(true, (hex & 0x10) != 0 || (value & 0x10) != 0, eventAt);
                 }
             }
         } catch (Exception ignored) {}
@@ -373,7 +384,7 @@ public final class ApcUpsService {
     }
 
     private static DataSignal readDataSignal(Path path) {
-        if (!isFresh(path)) return new DataSignal(false, false, OptionalInt.empty(), OptionalLong.empty());
+        if (!Files.isRegularFile(path)) return new DataSignal(false, false, OptionalInt.empty(), OptionalLong.empty());
         try {
             List<String> lines = readTailLines(path, 128 * 1024);
             String latest = null;
@@ -384,6 +395,10 @@ public final class ApcUpsService {
                 if (!line.isBlank() && !line.startsWith("Date and Time")) { latest = line; latestIndex = i; break; }
             }
             if (latest == null) return new DataSignal(false, false, OptionalInt.empty(), OptionalLong.empty());
+            Instant eventAt = parseDataTimestamp(latest);
+            if (!isFreshEvent(eventAt)) {
+                return new DataSignal(false, false, OptionalInt.empty(), OptionalLong.empty(), eventAt);
+            }
             for (int i = latestIndex - 1; i >= 0; i--) {
                 String candidate = lines.get(i).trim();
                 if (candidate.toLowerCase().contains("runtime") || candidate.toLowerCase().contains("remaining")) {
@@ -398,7 +413,7 @@ public final class ApcUpsService {
             String lineVoltage = columns[3].trim();
             boolean onBattery = lineVoltage.equalsIgnoreCase("N/A") || lineVoltage.isBlank();
             OptionalLong remaining = parseRemainingSeconds(header, columns);
-            return new DataSignal(onBattery || lineVoltage.matches("[-+]?\\d+(\\.\\d+)?"), onBattery, capacity, remaining);
+            return new DataSignal(onBattery || lineVoltage.matches("[-+]?\\d+(\\.\\d+)?"), onBattery, capacity, remaining, eventAt);
         } catch (Exception ignored) { return new DataSignal(false, false, OptionalInt.empty(), OptionalLong.empty()); }
     }
 
@@ -423,12 +438,32 @@ public final class ApcUpsService {
         return value != null && value.isPresent() ? Long.toString(value.getAsLong()) : "unknown";
     }
 
-    private static boolean isFresh(Path path) {
+    /** Freshness is based on the timestamp of the actual UPS event, never on
+     * an unrelated write elsewhere in PowerChute's log file. */
+    private static boolean isFreshEvent(Instant eventAt) {
+        if (eventAt == null) return false;
+        long age = java.time.Duration.between(eventAt, Instant.now()).toMillis();
+        long maxAge = Settings.getUpsStatusFreshSeconds() * 1000L;
+        // Any future event is not current evidence; fail closed on clock skew.
+        return age >= 0L && age <= maxAge;
+    }
+
+    private static Instant parseStatusTimestamp(String line) {
+        Matcher m = STATUS_TIME.matcher(line == null ? "" : line);
+        if (!m.find()) return null;
         try {
-            if (!Files.isRegularFile(path)) return false;
-            long age = Math.max(0L, System.currentTimeMillis() - Files.getLastModifiedTime(path).toMillis());
-            return age <= Settings.getUpsStatusFreshSeconds() * 1000L;
-        } catch (IOException e) { return false; }
+            return LocalDateTime.parse(m.group(1), POWERCHUTE_STATUS_TIME)
+                    .atZone(ZoneId.systemDefault()).toInstant();
+        } catch (DateTimeParseException e) { return null; }
+    }
+
+    private static Instant parseDataTimestamp(String line) {
+        if (line == null) return null;
+        String first = line.split("\\t", -1)[0].trim();
+        try {
+            return LocalDateTime.parse(first, POWERCHUTE_DATA_TIME)
+                    .atZone(ZoneId.systemDefault()).toInstant();
+        } catch (DateTimeParseException e) { return null; }
     }
 
     /** Read only the tail of a potentially unbounded PowerChute log. */
@@ -472,8 +507,15 @@ public final class ApcUpsService {
         return new ReconciledSignal(false, false, "no fresh UPS signal");
     }
 
-    record StatusSignal(boolean known, boolean onBattery) {}
+    record StatusSignal(boolean known, boolean onBattery, Instant eventAt) {
+        StatusSignal(boolean known, boolean onBattery) { this(known, onBattery, null); }
+    }
     record DataSignal(boolean known, boolean onBattery, OptionalInt capacity,
-                      OptionalLong remainingSeconds) {}
+                      OptionalLong remainingSeconds, Instant eventAt) {
+        DataSignal(boolean known, boolean onBattery, OptionalInt capacity,
+                   OptionalLong remainingSeconds) {
+            this(known, onBattery, capacity, remainingSeconds, null);
+        }
+    }
     record ReconciledSignal(boolean known, boolean onBattery, String source) {}
 }

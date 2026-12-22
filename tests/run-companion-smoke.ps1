@@ -20,7 +20,9 @@ $cases = @(
     'SystemPressureRegression',
     'ViewingProgressRegression',
     'DeviceProfileRegression',
-    'UpsCapabilityRegression'
+    'UpsCapabilityRegression',
+    'ApcUpsServiceTimestampRegression',
+    'UpsEventTimestampJvmRegression'
 )
 $jvmOptions = @()
 if ([Environment]::OSVersion.Platform -eq 'Win32NT') {

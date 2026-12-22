@@ -44,6 +44,7 @@ public class Settings {
     private static String LOCAL_TTS_KOBOLD_RUNNER_SHA256;
     private static String LOCAL_TTS_KOBOLD_MODEL_SHA256;
     private static String LOCAL_TTS_REFERENCE_SHA256;
+    private static String FIXED_LINE_CACHE_VOICE_ID;
     private static int LOCAL_TTS_RATE;
     private static boolean LOCAL_TTS_FALLBACK_BEFORE_AZURE;
     private static boolean FIXED_LINE_MAINTENANCE_ENABLED;
@@ -364,6 +365,8 @@ public class Settings {
             LOCAL_TTS_KOBOLD_RUNNER_SHA256 = props.getProperty("ciel.localTts.koboldRunnerSha256", "").trim();
             LOCAL_TTS_KOBOLD_MODEL_SHA256 = props.getProperty("ciel.localTts.koboldModelSha256", "").trim();
             LOCAL_TTS_REFERENCE_SHA256 = props.getProperty("ciel.localTts.referenceSha256", "").trim();
+            FIXED_LINE_CACHE_VOICE_ID = props.getProperty(
+                    "ciel.fixedLineCache.voiceId", "shuna-qwen-phonokana").trim();
             LOCAL_TTS_RATE = (int) parseLong(props.getProperty("ciel.localTts.rate", "0"), 0L, -10L, 10L);
             LOCAL_TTS_FALLBACK_BEFORE_AZURE = Boolean.parseBoolean(props.getProperty(
                     "ciel.localTts.fallbackBeforeAzure", Boolean.toString(!RuntimeProfile.isPublicBuild())));
@@ -517,6 +520,7 @@ public class Settings {
     public static String getLocalTtsKoboldRunnerSha256() { return LOCAL_TTS_KOBOLD_RUNNER_SHA256; }
     public static String getLocalTtsKoboldModelSha256() { return LOCAL_TTS_KOBOLD_MODEL_SHA256; }
     public static String getLocalTtsReferenceSha256() { return LOCAL_TTS_REFERENCE_SHA256; }
+    public static String getFixedLineCacheVoiceId() { return FIXED_LINE_CACHE_VOICE_ID; }
     public static int getLocalTtsRate() { return LOCAL_TTS_RATE; }
     public static boolean isLocalTtsFallbackBeforeAzure() { return LOCAL_TTS_FALLBACK_BEFORE_AZURE; }
     public static boolean isFixedLineMaintenanceEnabled() { return FIXED_LINE_MAINTENANCE_ENABLED; }
