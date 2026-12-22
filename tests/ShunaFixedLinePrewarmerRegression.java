@@ -74,6 +74,17 @@ public final class ShunaFixedLinePrewarmerRegression {
                 .getAsString().contains(".speechtext3.")) throw new AssertionError("raw cache key not migrated");
         var preparedBoot = ShunaFixedLinePrewarmer.prepareForCacheForTests(lines.get(0));
         var preparedLogin = ShunaFixedLinePrewarmer.prepareForCacheForTests(lines.get(1));
+        String fallbackPhonokana = SpeechService.prepareQwenLocalTextForTests(
+                "Welcome back, Master.", "warm_login_fallback", "ja-JP");
+        String astronomyPhonokana = SpeechService.prepareQwenLocalTextForTests(
+                "The moon is visible tonight.", "dynamic.astronomy", "ja-JP");
+        if (!SpeechService.isSafePreparedPhonokana(fallbackPhonokana)
+                || !SpeechService.isSafePreparedPhonokana(astronomyPhonokana)
+                || fallbackPhonokana.matches(".*[a-zA-Z].*")
+                || astronomyPhonokana.matches(".*[a-zA-Z].*")) {
+            throw new AssertionError("local Shuna phonokana boundary failed fallback="
+                    + fallbackPhonokana + " astronomy=" + astronomyPhonokana);
+        }
         var bootPath = FixedLineSpeechCache.resolveVerifiedWavForTests(preparedBoot.text(), preparedBoot.key(), "ja-JP");
         var loginPath = FixedLineSpeechCache.resolveVerifiedWavForTests(preparedLogin.text(), preparedLogin.key(), "ja-JP");
         var wrongPath = FixedLineSpeechCache.resolveVerifiedWavForTests(preparedBoot.text(), "wrong-key", "ja-JP");

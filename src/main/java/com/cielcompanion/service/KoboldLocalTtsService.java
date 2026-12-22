@@ -16,11 +16,20 @@ import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 /** Optional loopback-only Qwen3-TTS adapter served by KoboldCpp. */
 public final class KoboldLocalTtsService {
     private static final long MAX_WAV_BYTES = 16L * 1024L * 1024L;
     private static final AtomicBoolean PREWARM_IN_FLIGHT = new AtomicBoolean();
+    private static final ExecutorService NETWORK = Executors.newCachedThreadPool(r -> {
+        Thread thread = new Thread(r, "ciel-qwen-tts-request");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private record Response(int status, byte[] audio, long headerMillis, long totalMillis) {}
     private KoboldLocalTtsService() {}
 
     public static boolean isConfigured() {
@@ -114,13 +123,32 @@ public final class KoboldLocalTtsService {
             try (OutputStream out = connection.getOutputStream()) {
                 out.write(body.toString().getBytes(StandardCharsets.UTF_8));
             }
-            long headerStartedNanos = System.nanoTime();
-            int status = connection.getResponseCode();
-            long headerMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - headerStartedNanos);
-            InputStream response = status >= 200 && status < 300
-                    ? connection.getInputStream() : connection.getErrorStream();
             long deadlineNanos = startedNanos + TimeUnit.MILLISECONDS.toNanos(readTimeout);
-            byte[] audio = response == null ? new byte[0] : readAll(response, deadlineNanos, MAX_WAV_BYTES);
+            HttpURLConnection activeConnection = connection;
+            Future<Response> request = NETWORK.submit(() -> {
+                long headerStartedNanos = System.nanoTime();
+                int status = activeConnection.getResponseCode();
+                long headerMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - headerStartedNanos);
+                InputStream response = status >= 200 && status < 300
+                        ? activeConnection.getInputStream() : activeConnection.getErrorStream();
+                byte[] audio = response == null ? new byte[0] : readAll(response, deadlineNanos, MAX_WAV_BYTES);
+                return new Response(status, audio, headerMillis,
+                        TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos));
+            });
+            Response result;
+            try {
+                long remainingNanos = deadlineNanos - System.nanoTime();
+                if (remainingNanos <= 0) throw new TimeoutException("tts-total-deadline");
+                result = request.get(remainingNanos, TimeUnit.NANOSECONDS);
+            } catch (TimeoutException timeout) {
+                request.cancel(true);
+                activeConnection.disconnect();
+                System.out.println("[Local Qwen TTS] Failed reason=total-deadline mode="
+                        + (background ? "prewarm" : "speech"));
+                return null;
+            }
+            int status = result.status();
+            byte[] audio = result.audio();
             if (status < 200 || status >= 300 || audio.length < 64) {
                 System.out.println("[Local Qwen TTS] Failed status=" + status
                         + " reason=empty-or-http mode=" + (background ? "prewarm" : "speech"));
@@ -129,7 +157,7 @@ public final class KoboldLocalTtsService {
             if (background) {
                 long totalMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos);
                 System.out.println("[Local Qwen TTS] prewarm response=accepted budget_ms=" + readTimeout
-                        + " header_ms=" + headerMillis + " total_ms=" + totalMillis);
+                        + " header_ms=" + result.headerMillis() + " total_ms=" + totalMillis);
             }
             return audio;
         } catch (Exception failure) {

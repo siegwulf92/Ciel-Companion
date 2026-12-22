@@ -199,7 +199,8 @@ public final class ShunaFixedLinePrewarmer {
                 if (line == null || line.key() == null || line.text() == null || line.text().isBlank()) continue;
                 JsonObject existing = find(entries, line.key(), line.text());
                 if (existing != null && validEntry(existing, line, storeRoot)) continue;
-                byte[] audio = generator.generate(line.text());
+                String localText = SpeechService.prepareQwenLocalText(line.text(), line.key(), configuredLanguage());
+                byte[] audio = localText.isBlank() ? null : generator.generate(localText);
                 if (audio == null || !validWav(audio)) return new RunResult("generation-failed", line.key(), 0, entries.size());
                 JsonObject generated = metadata(line, audio);
                 writeVersion(storeRoot, generated, audio);
@@ -387,8 +388,11 @@ public final class ShunaFixedLinePrewarmer {
             Path audio = realVersion.resolve("audio.wav");
             Path manifest = realVersion.resolve("manifest.json");
             if (!Files.isRegularFile(audio) || !Files.isRegularFile(manifest)) return false;
-            byte[] bytes = readBounded(audio, MAX_WAV_BYTES);
-            byte[] manifestBytes = readBounded(manifest, MAX_MANIFEST_BYTES);
+            Path realAudio = audio.toRealPath();
+            Path realManifest = manifest.toRealPath();
+            if (!realAudio.startsWith(realVersion) || !realManifest.startsWith(realVersion)) return false;
+            byte[] bytes = readBounded(realAudio, MAX_WAV_BYTES);
+            byte[] manifestBytes = readBounded(realManifest, MAX_MANIFEST_BYTES);
             if (bytes == null || manifestBytes == null) return false;
             if (!validWav(bytes) || !sha256(bytes).equalsIgnoreCase(string(expected, "wav_sha256"))) return false;
             JsonObject actual = JsonParser.parseString(new String(manifestBytes, StandardCharsets.UTF_8)).getAsJsonObject();
