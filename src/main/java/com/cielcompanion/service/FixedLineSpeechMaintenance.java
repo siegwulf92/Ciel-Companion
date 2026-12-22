@@ -6,6 +6,7 @@ import com.cielcompanion.util.ProjectPaths;
 
 import java.nio.file.Path;
 import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -14,9 +15,12 @@ import java.util.concurrent.atomic.AtomicBoolean;
 /** Opt-in daily owner for missing Shuna fixed-line cache entries. */
 public final class FixedLineSpeechMaintenance {
     private static final AtomicBoolean IN_FLIGHT = new AtomicBoolean();
-    private static volatile LocalDate lastAttemptDate;
     private static volatile LocalDate lastBlockedDate;
     private static volatile long lastBlockedAt;
+    private static volatile long nextCheckAt;
+    private static final long RETRY_DELAY_MS = 15 * 60 * 1000L;
+    private static final long POWER_RECHECK_DELAY_MS = 60 * 1000L;
+    private static final long CLAIM_RECHECK_DELAY_MS = 30 * 1000L;
 
     private FixedLineSpeechMaintenance() { }
 
@@ -25,8 +29,10 @@ public final class FixedLineSpeechMaintenance {
 
     public static void tick() {
         if (!Settings.isFixedLineMaintenanceEnabled()) return;
+        long now = System.currentTimeMillis();
+        if (now < nextCheckAt) return;
         LocalDate today = LocalDate.now();
-        if (today.equals(lastAttemptDate) || !IN_FLIGHT.compareAndSet(false, true)) return;
+        if (!IN_FLIGHT.compareAndSet(false, true)) return;
         Readiness readiness = readReadiness();
         String blocked = blockedReason(readiness);
         if (blocked != null) {
@@ -37,9 +43,17 @@ public final class FixedLineSpeechMaintenance {
         String dailyKey = "fixed-line-cache-maintenance:" + today;
         String id = InitiativeLedgerService.rollForwardPending("fixed-line-cache-maintenance", dailyKey);
         if (id == null) id = InitiativeLedgerService.claim(dailyKey, "tts-cache", "daily Shuna fixed-line upkeep");
-        if (id == null) { IN_FLIGHT.set(false); return; }
+        if (id == null) {
+            long persistedRetry = InitiativeLedgerService.nextAttemptAt(dailyKey);
+            String status = InitiativeLedgerService.statusForKey(dailyKey);
+            nextCheckAt = "completed".equals(status)
+                    ? nextCheckAfter(today, now, null, 0)
+                    : (persistedRetry > now ? persistedRetry : now + CLAIM_RECHECK_DELAY_MS);
+            IN_FLIGHT.set(false);
+            return;
+        }
         final String ledgerId = id;
-        lastAttemptDate = today;
+        nextCheckAt = now + CLAIM_RECHECK_DELAY_MS;
         CompletableFuture.runAsync(() -> {
             try {
                 Path store = configuredStore();
@@ -52,32 +66,42 @@ public final class FixedLineSpeechMaintenance {
                 String detail = "generated=" + result.generated() + "; missing=" + result.initiallyMissing()
                         + "; pending=" + result.remainingMissing() + "; state=" + result.state();
                 String ledgerState = ledgerState(result);
+                long retryAt = nextCheckAfter(today, System.currentTimeMillis(), ledgerState, result.remainingMissing());
                 if ("pending".equals(ledgerState)) {
-                    InitiativeLedgerService.pending(ledgerId, detail, System.currentTimeMillis() + 86_400_000L);
+                    InitiativeLedgerService.pending(ledgerId, detail, retryAt);
                 } else if ("failed".equals(ledgerState)) {
-                    InitiativeLedgerService.fail(ledgerId, detail, System.currentTimeMillis() + 86_400_000L);
+                    InitiativeLedgerService.fail(ledgerId, detail, retryAt);
                 } else {
                     InitiativeLedgerService.complete(ledgerId, detail);
                 }
+                nextCheckAt = retryAt;
             } catch (Exception failure) {
-                InitiativeLedgerService.fail(ledgerId, "generation_failed=" + failure.getClass().getSimpleName(),
-                        System.currentTimeMillis() + 86_400_000L);
+                long retryAt = System.currentTimeMillis() + RETRY_DELAY_MS;
+                InitiativeLedgerService.fail(ledgerId, "generation_failed=" + failure.getClass().getSimpleName(), retryAt);
+                nextCheckAt = retryAt;
             } finally { IN_FLIGHT.set(false); }
         });
     }
 
     private static void recordBlocked(LocalDate today, String blocked) {
         long now = System.currentTimeMillis();
+        long retryAt = now + blockedRetryDelay(blocked);
         if (today.equals(lastBlockedDate) && now - lastBlockedAt < 900_000L) {
+            nextCheckAt = retryAt;
             IN_FLIGHT.set(false); return;
         }
         lastBlockedDate = today; lastBlockedAt = now;
+        nextCheckAt = retryAt;
         InitiativeLedgerService.initialize();
         String dailyKey = "fixed-line-cache-maintenance:" + today;
         String id = InitiativeLedgerService.rollForwardPending("fixed-line-cache-maintenance", dailyKey);
         if (id == null) id = InitiativeLedgerService.claim(dailyKey, "tts-cache", "daily Shuna fixed-line upkeep");
-        if (id != null) InitiativeLedgerService.fail(id, blocked, now + 900_000L);
+        if (id != null) InitiativeLedgerService.fail(id, blocked, retryAt);
         IN_FLIGHT.set(false);
+    }
+
+    static long blockedRetryDelay(String blocked) {
+        return "power-unknown".equals(blocked) ? POWER_RECHECK_DELAY_MS : RETRY_DELAY_MS;
     }
 
     private static Readiness readReadiness() {
@@ -107,6 +131,13 @@ public final class FixedLineSpeechMaintenance {
                 || "generation-failed".equals(result.state()) || result.state().startsWith("deferred")) return "failed";
         if (result.remainingMissing() > 0) return "pending";
         return "completed";
+    }
+
+    /** Schedules a bounded retry for partial/failed work and rolls complete work to tomorrow. */
+    static long nextCheckAfter(LocalDate today, long now, String state, int remainingMissing) {
+        if ("pending".equals(state) && remainingMissing > 0) return now + RETRY_DELAY_MS;
+        if ("failed".equals(state)) return now + RETRY_DELAY_MS;
+        return today.plusDays(1).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli();
     }
 
     private static Path configuredStore() {

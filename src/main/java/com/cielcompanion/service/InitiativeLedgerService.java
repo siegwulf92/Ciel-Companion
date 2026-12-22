@@ -186,6 +186,38 @@ public final class InitiativeLedgerService {
         update(id, "pending", progress, nextAttemptAt);
     }
 
+    /** Returns the persisted retry time for a key, or zero for no active retry. */
+    public static long nextAttemptAt(String key) {
+        if (key == null || key.isBlank()) return 0L;
+        ensureInitialized();
+        LOCK.lock();
+        try {
+            for (JsonObject row : objects()) {
+                if (key.equals(value(row, "key", ""))) {
+                    String status = value(row, "status", "");
+                    if ("pending".equals(status) || "failed".equals(status)) {
+                        return longValue(row, "next_attempt_at", 0L);
+                    }
+                    return 0L;
+                }
+            }
+        } finally { LOCK.unlock(); }
+        return 0L;
+    }
+
+    /** Returns the persisted status for a key, or {@code unknown} when absent. */
+    public static String statusForKey(String key) {
+        if (key == null || key.isBlank()) return "unknown";
+        ensureInitialized();
+        LOCK.lock();
+        try {
+            for (JsonObject row : objects()) {
+                if (key.equals(value(row, "key", ""))) return value(row, "status", "unknown");
+            }
+        } finally { LOCK.unlock(); }
+        return "unknown";
+    }
+
     public static JsonObject snapshot() {
         ensureInitialized();
         LOCK.lock();
