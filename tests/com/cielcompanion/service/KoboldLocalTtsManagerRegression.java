@@ -79,8 +79,13 @@ public final class KoboldLocalTtsManagerRegression {
         hashDoesNotHoldLifecycleLock();
         staleReadyRecoveryRegression();
         healthyExpiryKeepsOwnedRunnerWarm();
+        concurrentRefreshKeepsOwnedRunnerWarm();
         supervisorRecoversWithoutSpeech();
         concurrencyRegression();
+        long prewarmBudget = KoboldLocalTtsService.backgroundReadTimeoutMillisForTests("ア".repeat(72));
+        if (prewarmBudget < 120_000L || prewarmBudget > 180_000L) {
+            throw new AssertionError("slow fixed-line prewarm budget is not bounded: " + prewarmBudget);
+        }
         System.out.println("Kobold local TTS manager regression passed");
     }
 
@@ -234,6 +239,50 @@ public final class KoboldLocalTtsManagerRegression {
         Thread.sleep(250);
         if (launches.get() != 1 || process.destroyCount.get() != 0) {
             throw new AssertionError("healthy expiry retired or duplicated the owned helper");
+        }
+        KoboldLocalTtsManager.shutdown();
+        KoboldLocalTtsManager.clearTestConfigForTests();
+    }
+
+    private static void concurrentRefreshKeepsOwnedRunnerWarm() throws Exception {
+        AtomicInteger launches = new AtomicInteger();
+        AtomicReference<FakeProcess> processRef = new AtomicReference<>();
+        CountDownLatch refreshEntered = new CountDownLatch(1);
+        CountDownLatch releaseRefresh = new CountDownLatch(1);
+        AtomicInteger probes = new AtomicInteger();
+        KoboldLocalTtsManager.Config refreshing = new KoboldLocalTtsManager.Config(
+                URI.create("http://127.0.0.1:5119"), Path.of("C:\\qwen\\koboldcpp.exe"),
+                Path.of("C:\\qwen\\model.gguf"), Path.of("C:\\qwen"),
+                (command, directory) -> {
+                    launches.incrementAndGet();
+                    FakeProcess process = new FakeProcess();
+                    processRef.set(process);
+                    return process;
+                }, endpoint -> {
+                    int probe = probes.incrementAndGet();
+                    if (probe > 2) {
+                        refreshEntered.countDown();
+                        try { releaseRefresh.await(2, TimeUnit.SECONDS); }
+                        catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+                    }
+                    return probe > 1;
+                }, () -> true, "refresh-same-owner");
+        KoboldLocalTtsManager.setTestConfigForTests(refreshing);
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+        while (!KoboldLocalTtsManager.requestReady() && System.nanoTime() < deadline) Thread.sleep(10);
+        if (launches.get() != 1) throw new AssertionError("refresh witness did not cold-start once");
+        FakeProcess process = processRef.get();
+        Thread.sleep(2_100);
+        if (!KoboldLocalTtsManager.requestReady()) throw new AssertionError("refresh did not admit existing owner");
+        if (!refreshEntered.await(2, TimeUnit.SECONDS)) throw new AssertionError("refresh probe did not start");
+        if (!KoboldLocalTtsManager.requestReady()) throw new AssertionError("concurrent refresh retired healthy owner");
+        if (process.destroyCount.get() != 0 || launches.get() != 1) {
+            throw new AssertionError("concurrent refresh duplicated or destroyed owner");
+        }
+        releaseRefresh.countDown();
+        Thread.sleep(100);
+        if (process.destroyCount.get() != 0 || launches.get() != 1) {
+            throw new AssertionError("successful refresh changed owned process");
         }
         KoboldLocalTtsManager.shutdown();
         KoboldLocalTtsManager.clearTestConfigForTests();

@@ -96,6 +96,45 @@ public final class ShunaFixedLinePrewarmerRegression {
         Files.write(root.resolve(wav), new byte[]{1, 2, 3});
         var repaired = ShunaFixedLinePrewarmer.runOnceForTests(store, lines, generator, () -> true);
         if (!"generated".equals(repaired.state()) || calls.get() != 5) throw new AssertionError("corrupt repair failed");
+
+        // A same-version directory can be corrupt even when its index entry
+        // still looks valid.  The writer must quarantine that exact directory
+        // and atomically promote fresh bytes instead of silently retaining it.
+        Path sameVersionStore = root.resolve(".local/shuna-fixed-lines-same-version");
+        AtomicInteger sameVersionCalls = new AtomicInteger();
+        var sameVersionGenerator = (ShunaFixedLinePrewarmer.Generator) text -> {
+            sameVersionCalls.incrementAndGet();
+            return silentWav();
+        };
+        var sameFirst = ShunaFixedLinePrewarmer.runOnceForTests(sameVersionStore,
+                List.of(lines.get(0)), sameVersionGenerator, () -> true);
+        if (!"generated".equals(sameFirst.state())) throw new AssertionError("same-version setup failed");
+        var sameDocument = com.google.gson.JsonParser.parseString(
+                Files.readString(sameVersionStore.resolve("current.json"))).getAsJsonObject();
+        String sameVersion = sameDocument.getAsJsonArray("entries").get(0).getAsJsonObject()
+                .get("cache_version").getAsString();
+        Files.write(sameVersionStore.resolve("versions").resolve(sameVersion).resolve("audio.wav"),
+                new byte[]{1, 2, 3});
+        var sameRepair = ShunaFixedLinePrewarmer.runOnceForTests(sameVersionStore,
+                List.of(lines.get(0)), sameVersionGenerator, () -> true);
+        if (!"generated".equals(sameRepair.state()) || sameVersionCalls.get() != 2) {
+            throw new AssertionError("same-version corrupt directory was not repaired");
+        }
+        try (var children = Files.list(sameVersionStore.resolve("versions"))) {
+            if (children.noneMatch(path -> path.getFileName().toString().startsWith(".corrupt-"))) {
+                throw new AssertionError("corrupt version was not retained for audit");
+            }
+        }
+        // Oversized and malformed version members are rejected before any
+        // unbounded read or manifest trust decision.
+        Path activeVersion = sameVersionStore.resolve("versions").resolve(sameVersion);
+        Files.write(activeVersion.resolve("audio.wav"), new byte[16 * 1024 * 1024 + 1]);
+        Files.writeString(activeVersion.resolve("manifest.json"), "{");
+        var boundedRepair = ShunaFixedLinePrewarmer.runOnceForTests(sameVersionStore,
+                List.of(lines.get(0)), sameVersionGenerator, () -> true);
+        if (!"generated".equals(boundedRepair.state()) || sameVersionCalls.get() != 3) {
+            throw new AssertionError("oversized or malformed version was not repaired safely");
+        }
         if (ShunaFixedLinePrewarmer.backoffSeconds(1) != 30L
                 || ShunaFixedLinePrewarmer.backoffSeconds(4) != 240L
                 || ShunaFixedLinePrewarmer.backoffSeconds(99) != 600L) {
