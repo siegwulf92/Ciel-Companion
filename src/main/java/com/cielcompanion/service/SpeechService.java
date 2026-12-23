@@ -11,6 +11,7 @@ import com.cielcompanion.mood.MoodConfig;
 import com.cielcompanion.CielState;
 import com.cielcompanion.service.LineManager.DialogueLine;
 import com.cielcompanion.mood.Emotion;
+import com.cielcompanion.util.PhonoKana;
 
 import java.awt.AWTException;
 import java.awt.Robot;
@@ -421,6 +422,20 @@ public class SpeechService {
 
     public static boolean isSafePreparedPhonokana(String text) {
         return isSafePhonokana(text);
+    }
+
+    /** Final local-Qwen boundary: source identity stays unchanged, while
+     * Latin text sent to Japanese Shuna is converted to safe Katakana. */
+    public static String prepareQwenLocalText(String text, String key, String languageCode) {
+        if (text == null || text.isBlank()) return "";
+        if (!"ja-JP".equalsIgnoreCase(languageCode)
+                || !Pattern.compile("[a-zA-Z]").matcher(text).find()) return text;
+        String converted = PhonoKana.getInstance().toKatakana(text);
+        return isSafePhonokana(converted) ? converted : "";
+    }
+
+    static String prepareQwenLocalTextForTests(String text, String key, String languageCode) {
+        return prepareQwenLocalText(text, key, languageCode);
     }
 
     private static void queuePreformatted(String text, String key, boolean isRare, boolean flushQueue,
@@ -854,7 +869,12 @@ public class SpeechService {
             if (qwenLocalPrimary) {
                 qwenLocalAttempted = true;
                 if (KoboldLocalTtsService.isConfigured()) {
-                    localSuccess = KoboldLocalTtsService.speak(text);
+                    String qwenText = prepareQwenLocalText(text, key, langCode);
+                    if (qwenText.isBlank()) {
+                        System.out.println("[Local Qwen TTS] Primary skipped reason=phonokana-unavailable; continuing fallback chain.");
+                    } else {
+                        localSuccess = KoboldLocalTtsService.speak(qwenText);
+                    }
                     if (localSuccess) {
                         deliveryProvider = "qwen-local";
                     } else {

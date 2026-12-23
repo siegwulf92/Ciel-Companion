@@ -12,6 +12,7 @@ import javax.sound.sampled.AudioFileFormat;
 import javax.sound.sampled.AudioFormat;
 import javax.sound.sampled.AudioSystem;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -39,6 +40,7 @@ public final class ShunaFixedLinePrewarmer {
     private static final String TEXT_MODE = "phonokana";
     private static final String FORMAT = "PCM16 mono 24000 Hz";
     private static final long MAX_WAV_BYTES = 16 * 1024 * 1024L;
+    private static final long MAX_MANIFEST_BYTES = 128 * 1024L;
     private static final Object LOCK = new Object();
     private static final AtomicLong NEXT_ATTEMPT_NANOS = new AtomicLong();
     private static final AtomicInteger FAILURE_STREAK = new AtomicInteger();
@@ -119,7 +121,7 @@ public final class ShunaFixedLinePrewarmer {
             if (now < NEXT_ATTEMPT_NANOS.get()) return;
             Path store = configuredStore();
             if (store == null) return;
-            RunResult result = runOnce(store, fixedLines(), KoboldLocalTtsService::generateWav, () -> {
+            RunResult result = runOnce(store, fixedLines(), KoboldLocalTtsService::generateWavForPrewarm, () -> {
                 if (SpeechService.isActivelySpeaking()) return false;
                 ApcUpsService.Snapshot power = ApcUpsService.readSnapshot();
                 // Unknown power is not permission to spend a background render.
@@ -197,7 +199,8 @@ public final class ShunaFixedLinePrewarmer {
                 if (line == null || line.key() == null || line.text() == null || line.text().isBlank()) continue;
                 JsonObject existing = find(entries, line.key(), line.text());
                 if (existing != null && validEntry(existing, line, storeRoot)) continue;
-                byte[] audio = generator.generate(line.text());
+                String localText = SpeechService.prepareQwenLocalText(line.text(), line.key(), configuredLanguage());
+                byte[] audio = localText.isBlank() ? null : generator.generate(localText);
                 if (audio == null || !validWav(audio)) return new RunResult("generation-failed", line.key(), 0, entries.size());
                 JsonObject generated = metadata(line, audio);
                 writeVersion(storeRoot, generated, audio);
@@ -266,7 +269,7 @@ public final class ShunaFixedLinePrewarmer {
                 && expectedReference.equalsIgnoreCase(string(entry, "reference_sha256")))) return false;
         try {
             Path wav = containedPath(ProjectPaths.root(), Path.of(string(entry, "wav")));
-            byte[] bytes = wav == null ? null : Files.readAllBytes(wav);
+            byte[] bytes = wav == null ? null : readBounded(wav, MAX_WAV_BYTES);
             return bytes != null && validWav(bytes)
                     && sha256(bytes).equalsIgnoreCase(string(entry, "wav_sha256"));
         } catch (Exception ignored) { return false; }
@@ -302,7 +305,8 @@ public final class ShunaFixedLinePrewarmer {
         try {
             Path wav = containedPath(ProjectPaths.root(), Path.of(string(entry, "wav")));
             if (wav == null) return false;
-            byte[] bytes = Files.readAllBytes(wav);
+            byte[] bytes = readBounded(wav, MAX_WAV_BYTES);
+            if (bytes == null) return false;
             return validWav(bytes) && sha256(bytes).equalsIgnoreCase(string(entry, "wav_sha256"));
         } catch (Exception ignored) { return false; }
     }
@@ -349,11 +353,71 @@ public final class ShunaFixedLinePrewarmer {
             stored.addProperty("wav", ProjectPaths.root().toAbsolutePath().normalize()
                     .relativize(version.resolve("audio.wav").toAbsolutePath().normalize()).toString().replace('\\', '/'));
             Files.writeString(staging.resolve("manifest.json"), stored.toString(), StandardCharsets.UTF_8);
-            if (!Files.exists(version)) moveAtomic(staging, version);
-            else deleteTree(staging);
+            if (!Files.exists(version)) {
+                moveAtomic(staging, version);
+            } else if (validVersion(version, stored)) {
+                deleteTree(staging);
+            } else {
+                // Never silently keep a corrupt same-version directory. Move
+                // it aside for audit/rollback, then atomically promote the
+                // freshly validated bytes.
+                Path quarantine = Files.createTempDirectory(versions, ".corrupt-" + version.getFileName() + "-");
+                deleteTree(quarantine);
+                moveAtomic(version, quarantine);
+                try {
+                    moveAtomic(staging, version);
+                } catch (Exception promotionFailure) {
+                    // Restore the prior directory if promotion itself fails;
+                    // current.json must never point at a missing version.
+                    try { moveAtomic(quarantine, version); }
+                    catch (Exception restoreFailure) { promotionFailure.addSuppressed(restoreFailure); }
+                    throw promotionFailure;
+                }
+            }
         } catch (Exception failure) {
             deleteTree(staging);
             throw failure instanceof IOException ? (IOException) failure : new IOException(failure);
+        }
+    }
+
+    private static boolean validVersion(Path version, JsonObject expected) {
+        try {
+            Path versions = version.getParent().toRealPath();
+            Path realVersion = version.toRealPath();
+            if (!realVersion.startsWith(versions) || !Files.isDirectory(realVersion)) return false;
+            Path audio = realVersion.resolve("audio.wav");
+            Path manifest = realVersion.resolve("manifest.json");
+            if (!Files.isRegularFile(audio) || !Files.isRegularFile(manifest)) return false;
+            Path realAudio = audio.toRealPath();
+            Path realManifest = manifest.toRealPath();
+            if (!realAudio.startsWith(realVersion) || !realManifest.startsWith(realVersion)) return false;
+            byte[] bytes = readBounded(realAudio, MAX_WAV_BYTES);
+            byte[] manifestBytes = readBounded(realManifest, MAX_MANIFEST_BYTES);
+            if (bytes == null || manifestBytes == null) return false;
+            if (!validWav(bytes) || !sha256(bytes).equalsIgnoreCase(string(expected, "wav_sha256"))) return false;
+            JsonObject actual = JsonParser.parseString(new String(manifestBytes, StandardCharsets.UTF_8)).getAsJsonObject();
+            for (String key : List.of("cache_version", "line_id", "text", "voice_id", "provider",
+                    "text_mode", "model_sha256", "reference_sha256", "wav_sha256", "format", "language")) {
+                if (!string(expected, key).equals(string(actual, key))) return false;
+            }
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private static byte[] readBounded(Path path, long maxBytes) throws IOException {
+        if (path == null || !Files.isRegularFile(path) || Files.size(path) > maxBytes) return null;
+        try (InputStream input = Files.newInputStream(path)) {
+            byte[] buffer = new byte[8192];
+            java.io.ByteArrayOutputStream output = new java.io.ByteArrayOutputStream();
+            int read;
+            while ((read = input.read(buffer)) >= 0) {
+                if (read == 0) continue;
+                if ((long) output.size() + read > maxBytes) return null;
+                output.write(buffer, 0, read);
+            }
+            return output.toByteArray();
         }
     }
 

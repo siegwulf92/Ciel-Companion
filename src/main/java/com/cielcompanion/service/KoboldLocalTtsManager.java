@@ -232,10 +232,17 @@ public final class KoboldLocalTtsManager {
         long generation;
         synchronized (LOCK) {
             if (readyState != null) {
-                if (readyState.generation == lifecycleGeneration
-                        && readyState.identity.equals(identity)
+                boolean sameOwnedProcess = readyState.identity.equals(identity)
                         && managedProcess == readyState.process
-                        && readyState.process.isAlive()) {
+                        && readyState.process.isAlive();
+                // A health refresh advances lifecycleGeneration before it
+                // probes.  Keep admitting the already-owned, same-identity
+                // runner during that probe; a transient probe must not retire
+                // or relaunch a healthy process on a concurrent speech call.
+                boolean refreshKeepsOwnership = startInFlight
+                        && identity.equals(inFlightIdentity);
+                if (sameOwnedProcess
+                        && (readyState.generation == lifecycleGeneration || refreshKeepsOwnership)) {
                     if (System.nanoTime() < readyState.validUntilNanos) return true;
                     // Expiry is a health-refresh boundary, not permission to
                     // kill a healthy owned runner. Re-probe asynchronously so
