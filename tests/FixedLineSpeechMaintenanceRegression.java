@@ -54,6 +54,12 @@ public final class FixedLineSpeechMaintenanceRegression {
                 "unknown power retry exceeded one minute");
         require(FixedLineSpeechMaintenance.blockedRetryDelay("media-active") >= 15 * 60 * 1000L,
                 "media guard retry was shortened");
+        String maintenanceSource = Files.readString(Path.of(
+                "src/main/java/com/cielcompanion/service/FixedLineSpeechMaintenance.java"));
+        require(maintenanceSource.contains("KoboldLocalTtsService.generateWavForPrewarm(text)"),
+                "enabled maintenance owner still uses the interactive renderer deadline");
+        require(!maintenanceSource.contains("KoboldLocalTtsService.generateWav(text)"),
+                "enabled maintenance owner retained a short renderer path");
         System.out.println("FixedLineSpeechMaintenanceRegression: PASS");
     }
     private static void require(boolean value, String message) { if (!value) throw new AssertionError(message); }

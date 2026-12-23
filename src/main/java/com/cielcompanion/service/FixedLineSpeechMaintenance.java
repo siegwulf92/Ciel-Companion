@@ -163,7 +163,11 @@ public final class FixedLineSpeechMaintenance {
     }
 
     private static byte[] generate(String text) {
-        return KoboldLocalTtsService.generateWav(text);
+        // Maintenance renders are long-running background work.  Keep the
+        // generous bounded deadline and single-flight admission used by the
+        // prewarmer; the interactive deadline is too short for the long
+        // PhonoKana fixed lines.
+        return KoboldLocalTtsService.generateWavForPrewarm(text);
     }
 
     static MaintenanceResult planForTests(List<DialogueLine> lines, java.util.Set<String> cached, int limit,
