@@ -104,6 +104,13 @@ public final class KoboldLocalTtsManager {
             + "K.TerminateProcess.argtypes=[wt.HANDLE,wt.UINT];K.TerminateProcess.restype=wt.BOOL\n"
             + "K.CloseHandle.argtypes=[wt.HANDLE];K.CloseHandle.restype=wt.BOOL\n"
             + "def fail(message): raise RuntimeError(message+':'+str(ctypes.get_last_error()))\n"
+            + "def process_start(pid):\n"
+            + " h=K.OpenProcess(Q,False,pid)\n"
+            + " if not h:return -1\n"
+            + " c=wt.FILETIME();e=wt.FILETIME();k=wt.FILETIME();u=wt.FILETIME()\n"
+            + " ok=K.GetProcessTimes(h,ctypes.byref(c),ctypes.byref(e),ctypes.byref(k),ctypes.byref(u));K.CloseHandle(h)\n"
+            + " if not ok:return -1\n"
+            + " return ((c.dwHighDateTime<<32)+c.dwLowDateTime)//10000-11644473600000\n"
             + "def owner_alive():\n"
             + " h=K.OpenProcess(Q,False,owner)\n"
             + " if not h:return False\n"
@@ -114,6 +121,9 @@ public final class KoboldLocalTtsManager {
             + " if not ok:return False\n"
             + " ticks=(c.dwHighDateTime<<32)+c.dwLowDateTime\n"
             + " return owner_start>=0 and (ticks//10000)-11644473600000==owner_start\n"
+            + "bootstrap=os.getppid();bootstrap_start=process_start(bootstrap)\n"
+            + "def bootstrap_alive(): return bootstrap>0 and bootstrap_start>=0 and process_start(bootstrap)==bootstrap_start\n"
+            + "if not bootstrap_alive():fail('bootstrap-parent-unavailable')\n"
             + "if not owner_alive():fail('owner-not-alive')\n"
             + "job=K.CreateJobObjectW(None,None)\n"
             + "if not job:fail('job-create')\n"
@@ -124,7 +134,7 @@ public final class KoboldLocalTtsManager {
             + " if not K.CreateProcessW(None,cmd,None,None,False,CREATE_SUSPENDED|CREATE_NO_WINDOW,None,sys.argv[1],ctypes.byref(si),ctypes.byref(pi)):fail('child-create')\n"
             + " try:\n"
             + "  if not K.AssignProcessToJobObject(job,pi.process):fail('job-assign')\n"
-            + "  if not owner_alive():fail('owner-exited-before-resume')\n"
+            + "  if not bootstrap_alive() or not owner_alive():fail('owner-exited-before-resume')\n"
             + "  if K.ResumeThread(pi.thread)==0xffffffff:fail('child-resume')\n"
             + " except Exception:\n"
             + "  K.TerminateProcess(pi.process,1);K.CloseHandle(pi.thread);K.CloseHandle(pi.process);raise\n"
@@ -134,7 +144,7 @@ public final class KoboldLocalTtsManager {
             + "  while True:\n"
             + "   code=wt.DWORD()\n"
             + "   if not K.GetExitCodeProcess(pi.process,ctypes.byref(code)) or code.value!=259:break\n"
-            + "   if not owner_alive():break\n"
+            + "   if not bootstrap_alive() or not owner_alive():break\n"
             + "   time.sleep(0.25)\n"
             + " finally:\n"
             + "  if K.GetExitCodeProcess(pi.process,ctypes.byref(code)) and code.value==259:K.TerminateProcess(pi.process,1)\n"
@@ -729,6 +739,28 @@ public final class KoboldLocalTtsManager {
     }
 
     private static final class DefaultLauncher implements ProcessLauncher {
+        static String readHandshakeLine(Process bootstrap, BufferedReader output, long timeoutMillis)
+                throws Exception {
+            CompletableFuture<String> firstLine = new CompletableFuture<>();
+            Thread reader = new Thread(() -> {
+                try { firstLine.complete(output.readLine()); }
+                catch (Exception failure) { firstLine.completeExceptionally(failure); }
+            }, "ciel-qwen-runner-handshake");
+            reader.setDaemon(true);
+            reader.start();
+            try {
+                return firstLine.get(timeoutMillis, TimeUnit.MILLISECONDS);
+            } catch (TimeoutException timeout) {
+                if (bootstrap.isAlive()) bootstrap.destroyForcibly();
+                throw new IllegalStateException("hidden-launch-timeout", timeout);
+            } catch (ExecutionException failure) {
+                throw new IllegalStateException("hidden-launch-handshake-failed", failure.getCause());
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("hidden-launch-interrupted", interrupted);
+            }
+        }
+
         @Override public ProcessHandleLike launch(List<String> command, Path workingDirectory) throws Exception {
             if (System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win")) {
                 String pythonw = ProjectPaths.pythonBackgroundExecutable();
@@ -747,24 +779,7 @@ public final class KoboldLocalTtsManager {
                 BufferedReader output = new BufferedReader(new InputStreamReader(
                         bootstrap.getInputStream(), StandardCharsets.UTF_8));
                 try {
-                    CompletableFuture<String> firstLine = new CompletableFuture<>();
-                    Thread reader = new Thread(() -> {
-                        try { firstLine.complete(output.readLine()); }
-                        catch (Exception failure) { firstLine.completeExceptionally(failure); }
-                    }, "ciel-qwen-runner-handshake");
-                    reader.setDaemon(true);
-                    reader.start();
-                    String line;
-                    try {
-                        line = firstLine.get(5, TimeUnit.SECONDS);
-                    } catch (TimeoutException timeout) {
-                        throw new IllegalStateException("hidden-launch-timeout", timeout);
-                    } catch (ExecutionException failure) {
-                        throw new IllegalStateException("hidden-launch-handshake-failed", failure.getCause());
-                    } catch (InterruptedException interrupted) {
-                        Thread.currentThread().interrupt();
-                        throw new IllegalStateException("hidden-launch-interrupted", interrupted);
-                    }
+                    String line = readHandshakeLine(bootstrap, output, 5_000L);
                     if (line == null || line.isBlank())
                         throw new IllegalStateException("hidden-launch-no-pid");
                     String[] pids = line.trim().split("\\s+");
@@ -810,8 +825,10 @@ public final class KoboldLocalTtsManager {
                     }
                     return new SupervisorHandle(bootstrapHandle, supervisor, child);
                 } catch (Exception failure) {
-                    try { output.close(); } catch (Exception ignored) {}
                     if (bootstrap.isAlive()) bootstrap.destroyForcibly();
+                    // The reader owns the blocking pipe read. Do not close its
+                    // BufferedReader from this thread while it may hold the
+                    // read lock; process termination releases the pipe.
                     throw failure;
                 }
             }

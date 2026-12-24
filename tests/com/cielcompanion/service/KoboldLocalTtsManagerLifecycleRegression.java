@@ -36,6 +36,8 @@ public final class KoboldLocalTtsManagerLifecycleRegression {
                 "supervisor must assign before resume and fail closed on launch errors");
         require(script.contains("ResumeThread.restype=wt.DWORD"),
                 "ResumeThread failure sentinel must be interpreted as an unsigned Win32 DWORD");
+        require(script.contains("bootstrap_alive") && script.contains("process_start"),
+                "wrapped pythonw supervisor must fence its exact parent start identity");
         require(script.contains("TerminateProcess(pi.process,1)") && script.contains("CloseHandle(job)"),
                 "supervisor must clean exact child/job handles on failure and exit");
         require((script.contains("owner_start >= 0") || script.contains("owner_start>=0"))
@@ -54,6 +56,9 @@ public final class KoboldLocalTtsManagerLifecycleRegression {
         System.setProperty("ciel.python", "C:\\Ciel Companion\\.venv\\Scripts\\python.exe");
         Method launch = launcherType.getDeclaredMethod("launch", List.class, Path.class);
         launch.setAccessible(true);
+        Method readHandshake = launcherType.getDeclaredMethod("readHandshakeLine",
+                Process.class, BufferedReader.class, long.class);
+        readHandshake.setAccessible(true);
         KoboldLocalTtsManager.ProcessHandleLike handle =
                 (KoboldLocalTtsManager.ProcessHandleLike) launch.invoke(
                         launcher,
@@ -75,6 +80,28 @@ public final class KoboldLocalTtsManagerLifecycleRegression {
             require(restarted.isAlive(), "normal restart must create a fresh owned supervisor");
         } finally {
             restarted.destroyTree();
+        }
+
+        for (String fragment : new String[] {"123 ", ""}) {
+            Process partial = new ProcessBuilder(System.getProperty("ciel.python"), "-c",
+                    "import sys,time;sys.stdout.write(" + quotePython(fragment)
+                            + ");sys.stdout.flush();time.sleep(30)").start();
+            BufferedReader partialOutput = new BufferedReader(new InputStreamReader(
+                    partial.getInputStream(), StandardCharsets.UTF_8));
+            long started = System.nanoTime();
+            try {
+                readHandshake.invoke(null, partial, partialOutput, 300L);
+                throw new AssertionError("partial or missing handshake must time out");
+            } catch (java.lang.reflect.InvocationTargetException expected) {
+                require(expected.getCause() instanceof IllegalStateException,
+                        "partial or missing handshake must fail as a bounded launch error");
+            } finally {
+                if (partial.isAlive()) partial.destroyForcibly();
+            }
+            require(System.nanoTime() - started < 2_000_000_000L,
+                    "partial or missing handshake must not block the caller");
+            require(partial.waitFor(2, java.util.concurrent.TimeUnit.SECONDS),
+                    "timed-out handshake process must be terminated");
         }
         Process owner = new ProcessBuilder("powershell.exe", "-NoProfile", "-Command",
                 "Start-Sleep -Seconds 30").start();
@@ -171,5 +198,9 @@ public final class KoboldLocalTtsManagerLifecycleRegression {
             if (portSupervisor.isAlive()) portSupervisor.destroyForcibly();
         }
         System.out.println("Kobold lifecycle regression passed: supervisor identity, PID-reuse fence, job-owned cleanup, restart and post-owner-loss port release.");
+    }
+
+    private static String quotePython(String value) {
+        return "'" + value.replace("'", "\\'") + "'";
     }
 }
