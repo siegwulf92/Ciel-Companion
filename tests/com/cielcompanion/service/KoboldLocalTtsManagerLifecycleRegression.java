@@ -34,6 +34,8 @@ public final class KoboldLocalTtsManagerLifecycleRegression {
         require(script.contains("CREATE_SUSPENDED") && script.contains("AssignProcessToJobObject")
                         && script.contains("ResumeThread"),
                 "supervisor must assign before resume and fail closed on launch errors");
+        require(script.contains("ResumeThread.restype=wt.DWORD"),
+                "ResumeThread failure sentinel must be interpreted as an unsigned Win32 DWORD");
         require(script.contains("TerminateProcess(pi.process,1)") && script.contains("CloseHandle(job)"),
                 "supervisor must clean exact child/job handles on failure and exit");
         require((script.contains("owner_start >= 0") || script.contains("owner_start>=0"))

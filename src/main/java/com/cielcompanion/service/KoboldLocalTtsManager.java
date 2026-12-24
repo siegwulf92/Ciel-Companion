@@ -90,7 +90,7 @@ public final class KoboldLocalTtsManager {
             + " _fields_=[('read',ctypes.c_ulonglong),('write',ctypes.c_ulonglong),('other',ctypes.c_ulonglong),('read_ops',ctypes.c_ulonglong),('write_ops',ctypes.c_ulonglong),('other_ops',ctypes.c_ulonglong)]\n"
             + "class JI(ctypes.Structure):\n"
             + " _fields_=[('basic',BL),('io',IO),('process_mem',ctypes.c_size_t),('job_mem',ctypes.c_size_t),('peak_process',ctypes.c_size_t),('peak_job',ctypes.c_size_t)]\n"
-            + "K.OpenProcess.restype=wt.HANDLE;K.CreateJobObjectW.restype=wt.HANDLE\n"
+            + "K.OpenProcess.restype=wt.HANDLE;K.CreateJobObjectW.restype=wt.HANDLE;K.ResumeThread.restype=wt.DWORD\n"
             + "K.CloseHandle.argtypes=[wt.HANDLE];K.CloseHandle.restype=wt.BOOL\n"
             + "def fail(message): raise RuntimeError(message+':'+str(ctypes.get_last_error()))\n"
             + "def owner_alive():\n"
