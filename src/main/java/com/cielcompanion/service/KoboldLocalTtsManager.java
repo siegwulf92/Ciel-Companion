@@ -22,8 +22,11 @@ import java.util.HashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeoutException;
 
 /**
  * Owns the optional Qwen/Kobold helper lifecycle.  It is deliberately opt-in:
@@ -66,6 +69,90 @@ public final class KoboldLocalTtsManager {
     private static final long RETRY_MAX_NANOS = Duration.ofMinutes(1).toNanos();
     private static final long READY_TIMEOUT_MILLIS = 30_000L;
     private static final long READY_TTL_NANOS = Duration.ofSeconds(2).toNanos();
+    /**
+     * Windows launches the hidden bootstrap through pythonw so KoboldCpp does
+     * not create a console window.  Keep that bootstrap alive as a supervisor
+     * instead of detaching immediately: if the JVM disappears, the supervisor
+     * verifies the owning JVM PID and process-start identity, then tears down
+     * the exact child it started when that owner exits or is replaced.
+     * This prevents a normal update/crash from leaving an unowned listener
+     * which a later Ciel instance must refuse to adopt.
+     */
+    private static final String WINDOWS_SUPERVISOR_SCRIPT =
+            "import ctypes,ctypes.wintypes as wt,os,subprocess,sys,time\n"
+            + "owner=int(sys.argv[2]);owner_start=int(sys.argv[3])\n"
+            + "K=ctypes.windll.kernel32;Q=0x1000;CREATE_SUSPENDED=4;CREATE_NO_WINDOW=0x08000000\n"
+            + "JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE=0x2000;JobObjectExtendedLimitInformation=9\n"
+            + "class SI(ctypes.Structure):\n"
+            + " _fields_=[('cb',wt.DWORD),('reserved',wt.LPWSTR),('desktop',wt.LPWSTR),('title',wt.LPWSTR),('x',wt.DWORD),('y',wt.DWORD),('xsize',wt.DWORD),('ysize',wt.DWORD),('xcount',wt.DWORD),('ycount',wt.DWORD),('fill',wt.DWORD),('flags',wt.DWORD),('show',wt.WORD),('reserved2',wt.WORD),('reserved_ptr',ctypes.POINTER(wt.BYTE)),('stdin',wt.HANDLE),('stdout',wt.HANDLE),('stderr',wt.HANDLE)]\n"
+            + "class PI(ctypes.Structure):\n"
+            + " _fields_=[('process',wt.HANDLE),('thread',wt.HANDLE),('pid',wt.DWORD),('tid',wt.DWORD)]\n"
+            + "class BL(ctypes.Structure):\n"
+            + " _fields_=[('user',ctypes.c_longlong),('job',ctypes.c_longlong),('flags',wt.DWORD),('min_ws',ctypes.c_size_t),('max_ws',ctypes.c_size_t),('active',wt.DWORD),('affinity',ctypes.c_void_p),('priority',wt.DWORD),('scheduling',wt.DWORD)]\n"
+            + "class IO(ctypes.Structure):\n"
+            + " _fields_=[('read',ctypes.c_ulonglong),('write',ctypes.c_ulonglong),('other',ctypes.c_ulonglong),('read_ops',ctypes.c_ulonglong),('write_ops',ctypes.c_ulonglong),('other_ops',ctypes.c_ulonglong)]\n"
+            + "class JI(ctypes.Structure):\n"
+            + " _fields_=[('basic',BL),('io',IO),('process_mem',ctypes.c_size_t),('job_mem',ctypes.c_size_t),('peak_process',ctypes.c_size_t),('peak_job',ctypes.c_size_t)]\n"
+            + "K.OpenProcess.argtypes=[wt.DWORD,wt.BOOL,wt.DWORD];K.OpenProcess.restype=wt.HANDLE\n"
+            + "K.GetExitCodeProcess.argtypes=[wt.HANDLE,ctypes.POINTER(wt.DWORD)];K.GetExitCodeProcess.restype=wt.BOOL\n"
+            + "K.GetProcessTimes.argtypes=[wt.HANDLE,ctypes.POINTER(wt.FILETIME),ctypes.POINTER(wt.FILETIME),ctypes.POINTER(wt.FILETIME),ctypes.POINTER(wt.FILETIME)];K.GetProcessTimes.restype=wt.BOOL\n"
+            + "K.CreateJobObjectW.argtypes=[ctypes.c_void_p,wt.LPCWSTR];K.CreateJobObjectW.restype=wt.HANDLE\n"
+            + "K.SetInformationJobObject.argtypes=[wt.HANDLE,wt.INT,ctypes.c_void_p,wt.DWORD];K.SetInformationJobObject.restype=wt.BOOL\n"
+            + "K.CreateProcessW.argtypes=[wt.LPCWSTR,wt.LPWSTR,ctypes.c_void_p,ctypes.c_void_p,wt.BOOL,wt.DWORD,ctypes.c_void_p,wt.LPCWSTR,ctypes.POINTER(SI),ctypes.POINTER(PI)];K.CreateProcessW.restype=wt.BOOL\n"
+            + "K.AssignProcessToJobObject.argtypes=[wt.HANDLE,wt.HANDLE];K.AssignProcessToJobObject.restype=wt.BOOL\n"
+            + "K.ResumeThread.argtypes=[wt.HANDLE];K.ResumeThread.restype=wt.DWORD\n"
+            + "K.TerminateProcess.argtypes=[wt.HANDLE,wt.UINT];K.TerminateProcess.restype=wt.BOOL\n"
+            + "K.CloseHandle.argtypes=[wt.HANDLE];K.CloseHandle.restype=wt.BOOL\n"
+            + "def fail(message): raise RuntimeError(message+':'+str(ctypes.get_last_error()))\n"
+            + "def process_start(pid):\n"
+            + " h=K.OpenProcess(Q,False,pid)\n"
+            + " if not h:return -1\n"
+            + " c=wt.FILETIME();e=wt.FILETIME();k=wt.FILETIME();u=wt.FILETIME()\n"
+            + " code=wt.DWORD();ok=K.GetProcessTimes(h,ctypes.byref(c),ctypes.byref(e),ctypes.byref(k),ctypes.byref(u)) and K.GetExitCodeProcess(h,ctypes.byref(code)) and code.value==259;K.CloseHandle(h)\n"
+            + " if not ok:return -1\n"
+            + " return ((c.dwHighDateTime<<32)+c.dwLowDateTime)//10000-11644473600000\n"
+            + "def owner_alive():\n"
+            + " h=K.OpenProcess(Q,False,owner)\n"
+            + " if not h:return False\n"
+            + " code=wt.DWORD()\n"
+            + " if not K.GetExitCodeProcess(h,ctypes.byref(code)) or code.value!=259:K.CloseHandle(h);return False\n"
+            + " c=wt.FILETIME();e=wt.FILETIME();k=wt.FILETIME();u=wt.FILETIME()\n"
+            + " ok=K.GetProcessTimes(h,ctypes.byref(c),ctypes.byref(e),ctypes.byref(k),ctypes.byref(u));K.CloseHandle(h)\n"
+            + " if not ok:return False\n"
+            + " ticks=(c.dwHighDateTime<<32)+c.dwLowDateTime\n"
+            + " return owner_start>=0 and (ticks//10000)-11644473600000==owner_start\n"
+            + "bootstrap=os.getppid();bootstrap_start=process_start(bootstrap)\n"
+            + "def bootstrap_alive(): return bootstrap>0 and bootstrap_start>=0 and process_start(bootstrap)==bootstrap_start\n"
+            + "if not bootstrap_alive():fail('bootstrap-parent-unavailable')\n"
+            + "if not owner_alive():fail('owner-not-alive')\n"
+            + "job=K.CreateJobObjectW(None,None)\n"
+            + "if not job:fail('job-create')\n"
+            + "ji=JI();ji.basic.flags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE\n"
+            + "if not K.SetInformationJobObject(job,JobObjectExtendedLimitInformation,ctypes.byref(ji),ctypes.sizeof(ji)):K.CloseHandle(job);fail('job-config')\n"
+            + "si=SI();si.cb=ctypes.sizeof(si);pi=PI();cmd=ctypes.create_unicode_buffer(subprocess.list2cmdline(sys.argv[4:]))\n"
+            + "try:\n"
+            + " if not K.CreateProcessW(None,cmd,None,None,False,CREATE_SUSPENDED|CREATE_NO_WINDOW,None,sys.argv[1],ctypes.byref(si),ctypes.byref(pi)):fail('child-create')\n"
+            + " try:\n"
+            + "  if not K.AssignProcessToJobObject(job,pi.process):fail('job-assign')\n"
+            + "  if not bootstrap_alive() or not owner_alive():fail('owner-exited-before-resume')\n"
+            + "  if K.ResumeThread(pi.thread)==0xffffffff:fail('child-resume')\n"
+            + " except Exception:\n"
+            + "  K.TerminateProcess(pi.process,1);K.CloseHandle(pi.thread);K.CloseHandle(pi.process);raise\n"
+            + " K.CloseHandle(pi.thread)\n"
+            + " print(str(os.getpid())+' '+str(pi.pid),flush=True)\n"
+            + " try:\n"
+            + "  while True:\n"
+            + "   code=wt.DWORD()\n"
+            + "   if not K.GetExitCodeProcess(pi.process,ctypes.byref(code)) or code.value!=259:break\n"
+            + "   if not bootstrap_alive() or not owner_alive():break\n"
+            + "   time.sleep(0.25)\n"
+            + " finally:\n"
+            + "  if K.GetExitCodeProcess(pi.process,ctypes.byref(code)) and code.value==259:K.TerminateProcess(pi.process,1)\n"
+            + "  K.CloseHandle(pi.process);K.CloseHandle(job)\n"
+            + "except Exception:\n"
+            + " try:K.CloseHandle(job)\n"
+            + " except Exception:pass\n"
+            + " raise\n";
     private static final Object FILE_CACHE_LOCK = new Object();
     private static ProcessHandleLike managedProcess;
     private static long nextAttemptNanos;
@@ -400,6 +487,8 @@ public final class KoboldLocalTtsManager {
         return ownedProcessAlive && endpointReady;
     }
 
+    static String windowsSupervisorScriptForTests() { return WINDOWS_SUPERVISOR_SCRIPT; }
+
     static List<String> commandFor(Path runner, Path model, URI endpoint) {
         return commandFor(runner, model, model.getParent(), endpoint);
     }
@@ -650,23 +739,98 @@ public final class KoboldLocalTtsManager {
     }
 
     private static final class DefaultLauncher implements ProcessLauncher {
+        static String readHandshakeLine(Process bootstrap, BufferedReader output, long timeoutMillis)
+                throws Exception {
+            CompletableFuture<String> firstLine = new CompletableFuture<>();
+            Thread reader = new Thread(() -> {
+                try { firstLine.complete(output.readLine()); }
+                catch (Exception failure) { firstLine.completeExceptionally(failure); }
+            }, "ciel-qwen-runner-handshake");
+            reader.setDaemon(true);
+            reader.start();
+            try {
+                return firstLine.get(timeoutMillis, TimeUnit.MILLISECONDS);
+            } catch (TimeoutException timeout) {
+                if (bootstrap.isAlive()) bootstrap.destroyForcibly();
+                throw new IllegalStateException("hidden-launch-timeout", timeout);
+            } catch (ExecutionException failure) {
+                throw new IllegalStateException("hidden-launch-handshake-failed", failure.getCause());
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("hidden-launch-interrupted", interrupted);
+            }
+        }
+
         @Override public ProcessHandleLike launch(List<String> command, Path workingDirectory) throws Exception {
             if (System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win")) {
                 String pythonw = ProjectPaths.pythonBackgroundExecutable();
                 if (!pythonw.toLowerCase(Locale.ROOT).endsWith("pythonw.exe")) {
                     throw new IllegalStateException("windowless-pythonw-unavailable");
                 }
-                String script = "import subprocess,sys; p=subprocess.Popen(sys.argv[2:],cwd=sys.argv[1]," 
-                        + "creationflags=0x08000000,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL); print(p.pid,flush=True)";
+                String script = WINDOWS_SUPERVISOR_SCRIPT;
                 List<String> wrapped = new ArrayList<>();
                 wrapped.add(pythonw); wrapped.add("-c"); wrapped.add(script);
-                wrapped.add(workingDirectory.toString()); wrapped.addAll(command);
+                wrapped.add(workingDirectory.toString());
+                wrapped.add(Long.toString(ProcessHandle.current().pid()));
+                wrapped.add(Long.toString(ProcessHandle.current().info().startInstant()
+                        .map(java.time.Instant::toEpochMilli).orElse(-1L)));
+                wrapped.addAll(command);
                 Process bootstrap = new ProcessBuilder(wrapped).redirectError(ProcessBuilder.Redirect.DISCARD).start();
-                if (!bootstrap.waitFor(5, TimeUnit.SECONDS)) { bootstrap.destroyForcibly(); throw new IllegalStateException("hidden-launch-timeout"); }
-                String output = new String(bootstrap.getInputStream().readAllBytes(), StandardCharsets.UTF_8).trim();
-                if (output.isBlank()) throw new IllegalStateException("hidden-launch-no-pid");
-                long pid = Long.parseLong(output.lines().findFirst().orElseThrow());
-                return new Handle(ProcessHandle.of(pid).orElseThrow());
+                BufferedReader output = new BufferedReader(new InputStreamReader(
+                        bootstrap.getInputStream(), StandardCharsets.UTF_8));
+                try {
+                    String line = readHandshakeLine(bootstrap, output, 5_000L);
+                    if (line == null || line.isBlank())
+                        throw new IllegalStateException("hidden-launch-no-pid");
+                    String[] pids = line.trim().split("\\s+");
+                    if (pids.length != 2) throw new IllegalStateException("hidden-launch-invalid-ownership");
+                    long supervisorPid;
+                    long childPid;
+                    try {
+                        supervisorPid = Long.parseLong(pids[0]);
+                        childPid = Long.parseLong(pids[1]);
+                    } catch (NumberFormatException malformed) {
+                        throw new IllegalStateException("hidden-launch-invalid-ownership", malformed);
+                    }
+                    ProcessHandle bootstrapHandle = bootstrap.toHandle();
+                    ProcessHandle supervisor = ProcessHandle.of(supervisorPid).orElseThrow(
+                            () -> new IllegalStateException("hidden-launch-supervisor-missing"));
+                    Path bootstrapPath = Path.of(pythonw).toAbsolutePath().normalize();
+                    Path supervisorPath = supervisor.info().command().map(Path::of)
+                            .map(Path::toAbsolutePath).map(Path::normalize).orElse(null);
+                    boolean directSupervisor = supervisorPid == bootstrap.pid();
+                    String supervisorName = supervisorPath == null ? ""
+                            : supervisorPath.getFileName().toString();
+                    boolean pythonSupervisor = supervisorName.equalsIgnoreCase("python.exe")
+                            || supervisorName.equalsIgnoreCase("pythonw.exe");
+                    boolean wrappedSupervisor = !directSupervisor
+                            && supervisor.parent().map(ProcessHandle::pid).orElse(-1L) == bootstrap.pid()
+                            && supervisorPath != null && pythonSupervisor
+                            && (bootstrapPath.getFileName().toString().equalsIgnoreCase(supervisorName)
+                                    || bootstrapPath.getFileName().toString().equalsIgnoreCase("pythonw.exe"));
+                    if (!directSupervisor && !wrappedSupervisor)
+                        throw new IllegalStateException("hidden-launch-supervisor-unrelated");
+                    ProcessHandle child = ProcessHandle.of(childPid).orElseThrow(
+                            () -> new IllegalStateException("hidden-launch-child-missing"));
+                    String expectedExecutable = Path.of(command.get(0)).getFileName().toString();
+                    String actualExecutable = child.info().command()
+                            .map(Path::of).map(Path::getFileName).map(Path::toString).orElse("");
+                    long parentPid = child.parent().map(ProcessHandle::pid).orElse(-1L);
+                    if (!supervisor.isAlive() || !child.isAlive()
+                            || parentPid != supervisor.pid()
+                            || !actualExecutable.equalsIgnoreCase(expectedExecutable)
+                            || childPid != child.pid()) {
+                        throw new IllegalStateException("hidden-launch-child-not-owned:" + parentPid
+                                + ":" + supervisor.pid() + ":" + actualExecutable + ":" + expectedExecutable);
+                    }
+                    return new SupervisorHandle(bootstrapHandle, supervisor, child);
+                } catch (Exception failure) {
+                    if (bootstrap.isAlive()) bootstrap.destroyForcibly();
+                    // The reader owns the blocking pipe read. Do not close its
+                    // BufferedReader from this thread while it may hold the
+                    // read lock; process termination releases the pipe.
+                    throw failure;
+                }
             }
             Process process = new ProcessBuilder(command).directory(workingDirectory.toFile())
                     .redirectOutput(ProcessBuilder.Redirect.DISCARD)
@@ -692,6 +856,54 @@ public final class KoboldLocalTtsManager {
             if (process.isAlive()) process.destroyForcibly();
             for (ProcessHandle child : descendants) {
                 if (child.isAlive()) child.destroyForcibly();
+            }
+        }
+    }
+
+    /** Exact supervisor/child pair returned by the Windows bootstrap. */
+    private static final class SupervisorHandle implements ProcessHandleLike {
+        private final ProcessHandle bootstrap;
+        private final ProcessHandle supervisor;
+        private final ProcessHandle child;
+
+        private SupervisorHandle(ProcessHandle bootstrap, ProcessHandle supervisor, ProcessHandle child) {
+            this.bootstrap = bootstrap;
+            this.supervisor = supervisor;
+            this.child = child;
+        }
+
+        @Override public boolean isAlive() {
+            return supervisor.isAlive() && child.isAlive()
+                    && (bootstrap.pid() == supervisor.pid() || bootstrap.isAlive());
+        }
+
+        @Override public void destroy() { destroyTree(); }
+
+        @Override public void destroyTree() {
+            // The child PID was emitted by the supervisor that created it and
+            // is never discovered by name or adopted from a listener.  Stop
+            // that exact child first, then the supervisor. The supervisor's
+            // cooperative cleanup handles owner loss; hard supervisor loss is
+            // deliberately left to the host-specific acceptance gate.
+            if (child.isAlive()) child.destroy();
+            waitFor(child);
+            if (child.isAlive()) child.destroyForcibly();
+            if (supervisor.isAlive()) supervisor.destroy();
+            waitFor(supervisor);
+            if (supervisor.isAlive()) supervisor.destroyForcibly();
+            if (child.isAlive()) child.destroyForcibly();
+            if (bootstrap.pid() != supervisor.pid() && bootstrap.isAlive()) bootstrap.destroy();
+            waitFor(bootstrap);
+            if (bootstrap.pid() != supervisor.pid() && bootstrap.isAlive()) bootstrap.destroyForcibly();
+        }
+
+        private static void waitFor(ProcessHandle process) {
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            while (process.isAlive() && System.nanoTime() < deadline) {
+                try { Thread.sleep(50L); } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
             }
         }
     }
