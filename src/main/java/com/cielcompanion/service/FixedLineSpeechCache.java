@@ -28,6 +28,20 @@ final class FixedLineSpeechCache {
 
     private FixedLineSpeechCache() {}
 
+    /** Owner-controlled import seam: only an already-staged manifest inside this project is accepted. */
+    public static boolean importOwnerApprovedManifest(Path stagedManifest) {
+        try {
+            Path root = ProjectPaths.root().toRealPath();
+            Path manifest = stagedManifest == null ? null : stagedManifest.toRealPath();
+            if (manifest == null || !manifest.startsWith(root) || !Files.isRegularFile(manifest)) return false;
+            Path store = root.resolve("voice_cache").resolve("Shuna");
+            FixedLineSpeechCacheStore.ingest(manifest, store);
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
     static Result tryPlay(String text, String key, String languageCode) {
         try {
             VerifiedAudio verifiedAudio = resolveVerifiedAudio(text, key, languageCode);

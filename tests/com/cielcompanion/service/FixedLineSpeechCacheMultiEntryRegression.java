@@ -38,6 +38,8 @@ public final class FixedLineSpeechCacheMultiEntryRegression {
             Path source = root.resolve("import.json");
             Files.writeString(source, document.toString(), StandardCharsets.UTF_8);
             configure(entries.get(0).getAsJsonObject());
+            require(FixedLineSpeechCache.importOwnerApprovedManifest(source), "owner import seam rejected staged manifest");
+            require(countEntries(root.resolve("voice_cache/Shuna")) == 2, "owner import did not create canonical index");
             FixedLineSpeechCacheStore.ingest(source, store);
             System.setProperty("ciel.fixedLineCacheStore", store.toString());
             require(FixedLineSpeechCacheStore.currentManifest(store).toFile().isFile(), "index created");
@@ -76,6 +78,11 @@ public final class FixedLineSpeechCacheMultiEntryRegression {
                 require(rejected, kind + " input accepted");
                 require(java.util.Arrays.equals(stable, Files.readAllBytes(FixedLineSpeechCacheStore.currentManifest(store))),
                         kind + " rejection changed index");
+                Path fresh = root.resolve("fresh-" + kind).resolve("voice_cache/Shuna");
+                rejected = false;
+                try { FixedLineSpeechCacheStore.ingest(badPath, fresh); }
+                catch (IOException expected) { rejected = true; }
+                require(rejected && !Files.exists(fresh.resolve("current.json")), kind + " accepted into empty store");
             }
             require(!java.util.Arrays.equals(before, Files.readAllBytes(FixedLineSpeechCacheStore.currentManifest(store))),
                     "third entry was not committed");
@@ -93,6 +100,18 @@ public final class FixedLineSpeechCacheMultiEntryRegression {
             });
             a.get(); Object prewarmResult = b.get(); pool.shutdown(); pool.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS);
             require(countEntries(store) == 4, "concurrent import preserved all entries: " + countEntries(store) + " result=" + prewarmResult);
+            JsonObject migrationIndex = JsonParser.parseString(Files.readString(FixedLineSpeechCacheStore.currentManifest(store))).getAsJsonObject();
+            List<JsonObject> migrationEntries = new java.util.ArrayList<>();
+            for (var item : migrationIndex.getAsJsonArray("entries")) migrationEntries.add(item.getAsJsonObject().deepCopy());
+            migrationEntries.get(0).addProperty("line_id", "boot_greeting.migrated");
+            JsonObject concurrent = migrationEntries.get(0).deepCopy();
+            concurrent.addProperty("line_id", "migration.concurrent");
+            concurrent.addProperty("cache_version", "migration-concurrent-" + concurrent.get("wav_sha256").getAsString().substring(0, 12));
+            var race = Executors.newFixedThreadPool(2);
+            Future<?> migration = race.submit(() -> { try { FixedLineSpeechCacheStore.replaceEntries(store, migrationEntries); } catch (IOException e) { throw new RuntimeException(e); } });
+            Future<?> unrelated = race.submit(() -> { try { FixedLineSpeechCacheStore.commitGeneratedEntry(store, concurrent, realAudio); } catch (IOException e) { throw new RuntimeException(e); } });
+            migration.get(); unrelated.get(); race.shutdown(); race.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS);
+            require(countEntries(store) == 5, "migration race lost unrelated entry");
             require(FixedLineSpeechCacheStore.currentManifest(store).toFile().isFile(), "reopen index");
             System.out.println("PASS: real schema2 two-entry import, third-entry preservation, rejection atomicity, selector reuse, and concurrent prewarm fence");
         } finally {

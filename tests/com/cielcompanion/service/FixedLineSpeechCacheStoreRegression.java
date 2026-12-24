@@ -19,6 +19,9 @@ public final class FixedLineSpeechCacheStoreRegression {
         JsonObject sourceObject = JsonParser.parseString(Files.readString(source)).getAsJsonObject();
         sourceObject.addProperty("provider", "qwen-local");
         sourceObject.addProperty("language", "ja-JP");
+        System.setProperty("ciel.fixedLineCache.modelSha256", sourceObject.get("model_sha256").getAsString());
+        System.setProperty("ciel.fixedLineCache.referenceSha256", sourceObject.get("reference_sha256").getAsString());
+        System.setProperty("ciel.fixedLineCache.language", "ja-JP");
         Path fixtureWav = scratch.resolve("warm_boot_return.wav");
         Files.copy(Path.of("C:\\Ciel Companion\\.local\\voice-clone-lab\\outputs\\phonokana-live-test2.wav"), fixtureWav);
         sourceObject.addProperty("wav", root.relativize(fixtureWav).toString().replace('\\', '/'));

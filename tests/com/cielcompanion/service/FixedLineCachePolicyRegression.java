@@ -21,7 +21,7 @@ public final class FixedLineCachePolicyRegression {
         Path scratch = Files.createTempDirectory(root, ".fixed-cache-policy-");
         String[] props = {"ciel.fixedLineCacheManifest", "ciel.fixedLineCacheStore",
                 "ciel.fixedLineCache.voiceId", "ciel.fixedLineCache.modelSha256",
-                "ciel.fixedLineCache.referenceSha256"};
+                "ciel.fixedLineCache.referenceSha256", "ciel.fixedLineCache.language"};
         String[] prior = new String[props.length];
         try {
             for (int i = 0; i < props.length; i++) {
@@ -56,6 +56,9 @@ public final class FixedLineCachePolicyRegression {
             manifest.addProperty("provider", "qwen-local");
             manifest.addProperty("language", "ja-JP");
             manifest.addProperty("reuse_before_inference", true);
+            System.setProperty("ciel.fixedLineCache.modelSha256", "1".repeat(64));
+            System.setProperty("ciel.fixedLineCache.referenceSha256", "2".repeat(64));
+            System.setProperty("ciel.fixedLineCache.language", "ja-JP");
             Files.writeString(source, manifest.toString(), StandardCharsets.UTF_8);
 
             Path store = scratch.resolve("store");

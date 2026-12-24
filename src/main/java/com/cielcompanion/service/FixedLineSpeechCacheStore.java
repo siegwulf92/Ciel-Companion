@@ -65,8 +65,7 @@ final class FixedLineSpeechCacheStore {
         Path root = ProjectPaths.root().toRealPath();
         Path store = checkedStore(root, storeRoot);
         String version = safeVersion(entry, string(entry, "wav_sha256"));
-        Path versions = store.resolve("versions");
-        Files.createDirectories(versions);
+        Path versions = checkedVersions(root, store);
         Path staging = Files.createTempDirectory(versions, ".prewarm-");
         Path target = versions.resolve(version).normalize();
         try {
@@ -97,11 +96,16 @@ final class FixedLineSpeechCacheStore {
         Path store = checkedStore(ProjectPaths.root().toRealPath(), storeRoot);
         withFence(store, () -> {
             Path root = ProjectPaths.root().toRealPath();
-            List<JsonObject> replacement = new ArrayList<>();
+            List<JsonObject> replacement = loadValidatedEntries(root, store);
             for (JsonObject entry : proposed) {
                 validateStored(root, store, entry);
-                if (find(replacement, string(entry, "line_id")) != null) throw new IOException("duplicate cache key");
-                replacement.add(entry.deepCopy());
+                JsonObject sameKey = find(replacement, string(entry, "line_id"));
+                if (sameKey != null) {
+                    replacement.set(replacement.indexOf(sameKey), entry.deepCopy());
+                } else {
+                    replacement.removeIf(existing -> sameContent(existing, entry));
+                    replacement.add(entry.deepCopy());
+                }
             }
             writeIndexLocked(store, replacement);
             return null;
@@ -131,14 +135,13 @@ final class FixedLineSpeechCacheStore {
         validateMetadata(line);
         Path wav = contained(root, root, string(line, "wav"));
         if (wav == null || Files.size(wav) <= 0 || Files.size(wav) > MAX_WAV_BYTES) throw new IOException("wav outside manifest root");
-        byte[] bytes = Files.readAllBytes(wav);
+        byte[] bytes = readBounded(wav, MAX_WAV_BYTES);
         String digest = sha256(bytes);
         if (!digest.equalsIgnoreCase(string(line, "wav_sha256")) || !validFormat(bytes, string(line, "format"))) {
             throw new IOException("wav identity or format mismatch");
         }
         String version = safeVersion(line, digest);
-        Path versions = storeRoot.toAbsolutePath().normalize().resolve("versions");
-        Files.createDirectories(versions);
+        Path versions = checkedVersions(root, storeRoot.toAbsolutePath().normalize());
         Path staging = Files.createTempDirectory(versions, ".ingest-");
         Path target = versions.resolve(version).normalize();
         if (!target.startsWith(versions)) { deleteTree(staging); throw new IOException("invalid cache version"); }
@@ -243,11 +246,21 @@ final class FixedLineSpeechCacheStore {
         return entries;
     }
 
-    private static List<JsonObject> members(JsonObject document) {
+    private static List<JsonObject> members(JsonObject document) throws IOException {
         List<JsonObject> result = new ArrayList<>();
         if (document.has("entries") && document.get("entries").isJsonArray()) {
-            for (var value : document.getAsJsonArray("entries")) if (value.isJsonObject()) result.add(value.getAsJsonObject());
+            for (var value : document.getAsJsonArray("entries")) {
+                if (!value.isJsonObject()) throw new IOException("schema2 entry is not an object");
+                result.add(value.getAsJsonObject());
+            }
         } else if (document.has("line_id")) result.add(document);
+        else throw new IOException("manifest has no entries");
+        for (JsonObject entry : result) {
+            String key = string(entry, "line_id");
+            if (key.isBlank() || result.stream().filter(other -> key.equals(string(other, "line_id"))).count() != 1) {
+                throw new IOException("duplicate or missing cache key");
+            }
+        }
         return result;
     }
 
@@ -255,7 +268,7 @@ final class FixedLineSpeechCacheStore {
         validateMetadata(entry);
         Path wav = contained(root, root, string(entry, "wav"));
         if (wav == null || !Files.isRegularFile(wav) || Files.size(wav) > MAX_WAV_BYTES) throw new IOException("stored WAV outside root");
-        byte[] bytes = Files.readAllBytes(wav);
+        byte[] bytes = readBounded(wav, MAX_WAV_BYTES);
         if (!sha256(bytes).equalsIgnoreCase(string(entry, "wav_sha256")) || !validFormat(bytes, string(entry, "format"))) {
             throw new IOException("stored WAV identity or format mismatch");
         }
@@ -267,6 +280,14 @@ final class FixedLineSpeechCacheStore {
     private static boolean sameIdentity(JsonObject left, JsonObject right) {
         for (String key : List.of("line_id", "text", "text_mode", "voice_id", "provider", "model_sha256",
                 "reference_sha256", "wav_sha256", "format", "language", "reuse_before_inference")) {
+            if (!string(left, key).equalsIgnoreCase(string(right, key))) return false;
+        }
+        return true;
+    }
+
+    private static boolean sameContent(JsonObject left, JsonObject right) {
+        for (String key : List.of("text", "text_mode", "voice_id", "provider", "model_sha256",
+                "reference_sha256", "format", "language", "reuse_before_inference")) {
             if (!string(left, key).equalsIgnoreCase(string(right, key))) return false;
         }
         return true;
@@ -333,7 +354,29 @@ final class FixedLineSpeechCacheStore {
             real = root.resolve(suffix).normalize();
         }
         if (!real.startsWith(root) || real.equals(root)) throw new IOException("cache store outside project");
+        Path versions = store.resolve("versions").normalize();
+        if (Files.exists(versions)) {
+            Path realVersions = versions.toRealPath();
+            if (!realVersions.startsWith(real) || !realVersions.startsWith(root)) throw new IOException("cache versions outside store");
+        } else {
+            Path parent = versions.getParent();
+            if (parent != null && Files.exists(parent) && !parent.toRealPath().startsWith(real)) {
+                throw new IOException("cache versions parent outside store");
+            }
+        }
         return store;
+    }
+
+    private static Path checkedVersions(Path root, Path store) throws IOException {
+        Files.createDirectories(store);
+        Path versions = store.resolve("versions").normalize();
+        Files.createDirectories(versions);
+        Path realStore = store.toRealPath();
+        Path realVersions = versions.toRealPath();
+        if (!realStore.startsWith(root) || !realVersions.startsWith(realStore)) {
+            throw new IOException("cache versions outside store");
+        }
+        return versions;
     }
 
     private static JsonObject parse(Path file) throws IOException {
@@ -342,14 +385,26 @@ final class FixedLineSpeechCacheStore {
     }
 
     private static void validateMetadata(JsonObject line) throws IOException {
+        String expectedLanguage = configured("ciel.fixedLineCache.language", Settings.getLocalTtsLanguageCode(), "ja-JP");
+        String expectedModel = configured("ciel.fixedLineCache.modelSha256", Settings.getLocalTtsKoboldModelSha256(), "");
+        String expectedReference = configured("ciel.fixedLineCache.referenceSha256", Settings.getLocalTtsReferenceSha256(), "");
         if (!EXPECTED_VOICE.equals(string(line, "voice_id")) || !EXPECTED_PROVIDER.equals(string(line, "provider"))
                 || !EXPECTED_MODE.equals(string(line, "text_mode")) || !EXPECTED_FORMAT.equals(string(line, "format"))
-                || string(line, "language").isBlank() || !line.has("reuse_before_inference")
+                || !expectedLanguage.equalsIgnoreCase(string(line, "language"))
+                || expectedModel.isBlank() || expectedReference.isBlank()
+                || !expectedModel.equalsIgnoreCase(string(line, "model_sha256"))
+                || !expectedReference.equalsIgnoreCase(string(line, "reference_sha256"))
+                || !line.has("reuse_before_inference")
                 || !line.get("reuse_before_inference").getAsBoolean()) throw new IOException("unsupported provider identity");
         for (String key : new String[]{"line_id", "text", "wav_sha256", "model_sha256", "reference_sha256"}) {
             if (string(line, key).isBlank()) throw new IOException("missing manifest identity: " + key);
         }
         if (!string(line, "wav_sha256").matches("(?i)[0-9a-f]{64}")) throw new IOException("invalid wav digest");
+    }
+
+    private static String configured(String property, String profile, String fallback) {
+        String override = System.getProperty(property, "").trim();
+        return override.isBlank() ? (profile == null || profile.isBlank() ? fallback : profile.trim()) : override;
     }
 
     private static String safeVersion(JsonObject line, String digest) throws IOException {
@@ -374,10 +429,14 @@ final class FixedLineSpeechCacheStore {
 
     private static boolean validVersion(Path version, JsonObject expected) throws IOException {
         Path real = version.toRealPath();
+        Path versions = real.getParent().toRealPath();
+        if (!real.startsWith(versions)) return false;
         Path audio = real.resolve("audio.wav");
         Path manifest = real.resolve("manifest.json");
-        if (!Files.isRegularFile(audio) || !Files.isRegularFile(manifest)) return false;
-        byte[] bytes = Files.readAllBytes(audio);
+        if (!Files.isRegularFile(audio) || !Files.isRegularFile(manifest)
+                || !audio.toRealPath().startsWith(real) || !manifest.toRealPath().startsWith(real)
+                || Files.size(audio) > MAX_WAV_BYTES || Files.size(manifest) > MAX_MANIFEST_BYTES) return false;
+        byte[] bytes = readBounded(audio, MAX_WAV_BYTES);
         return sha256(bytes).equalsIgnoreCase(string(expected, "wav_sha256"))
                 && validFormat(bytes, string(expected, "format"))
                 && sameIdentity(parse(manifest), expected);
@@ -399,6 +458,20 @@ final class FixedLineSpeechCacheStore {
     private static String sha256(byte[] bytes) throws IOException {
         try { return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes)); }
         catch (Exception e) { throw new IOException(e); }
+    }
+
+    private static byte[] readBounded(Path path, long maxBytes) throws IOException {
+        if (path == null || !Files.isRegularFile(path) || Files.size(path) > maxBytes) throw new IOException("bounded read rejected");
+        try (var input = Files.newInputStream(path); var output = new java.io.ByteArrayOutputStream()) {
+            byte[] buffer = new byte[8192];
+            int read;
+            while ((read = input.read(buffer)) >= 0) {
+                if (read == 0) continue;
+                if ((long) output.size() + read > maxBytes) throw new IOException("bounded read exceeded");
+                output.write(buffer, 0, read);
+            }
+            return output.toByteArray();
+        }
     }
 
     private static void moveAtomic(Path from, Path to) throws IOException {
