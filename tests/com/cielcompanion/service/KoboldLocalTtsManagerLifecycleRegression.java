@@ -101,6 +101,27 @@ public final class KoboldLocalTtsManagerLifecycleRegression {
             if (supervisor.isAlive()) supervisor.destroyForcibly();
         }
 
+        Process earlyOwner = new ProcessBuilder("powershell.exe", "-NoProfile", "-Command",
+                "Start-Sleep -Seconds 30").start();
+        long earlyPid = earlyOwner.pid();
+        long earlyStart = earlyOwner.info().startInstant()
+                .map(java.time.Instant::toEpochMilli).orElse(-1L);
+        earlyOwner.destroyForcibly();
+        require(earlyOwner.waitFor(2, java.util.concurrent.TimeUnit.SECONDS),
+                "early-owner fixture must terminate before bootstrap launch");
+        Process earlySupervisor = new ProcessBuilder(ProjectPaths.pythonBackgroundExecutable(), "-c", script,
+                ".", Long.toString(earlyPid), Long.toString(earlyStart),
+                "cmd.exe", "/c", "powershell.exe", "-NoProfile", "-Command", "Start-Sleep -Seconds 30")
+                .redirectError(ProcessBuilder.Redirect.DISCARD).start();
+        try {
+            require(earlySupervisor.waitFor(3, java.util.concurrent.TimeUnit.SECONDS),
+                    "dead owner must fail before creating a child");
+            require(earlySupervisor.getInputStream().readAllBytes().length == 0,
+                    "dead-owner bootstrap must not publish a child identity");
+        } finally {
+            if (earlySupervisor.isAlive()) earlySupervisor.destroyForcibly();
+        }
+
         int port;
         try (ServerSocket reserved = new ServerSocket(0, 50, java.net.InetAddress.getLoopbackAddress())) {
             port = reserved.getLocalPort();

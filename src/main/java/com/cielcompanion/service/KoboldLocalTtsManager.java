@@ -22,8 +22,11 @@ import java.util.HashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeoutException;
 
 /**
  * Owns the optional Qwen/Kobold helper lifecycle.  It is deliberately opt-in:
@@ -90,7 +93,15 @@ public final class KoboldLocalTtsManager {
             + " _fields_=[('read',ctypes.c_ulonglong),('write',ctypes.c_ulonglong),('other',ctypes.c_ulonglong),('read_ops',ctypes.c_ulonglong),('write_ops',ctypes.c_ulonglong),('other_ops',ctypes.c_ulonglong)]\n"
             + "class JI(ctypes.Structure):\n"
             + " _fields_=[('basic',BL),('io',IO),('process_mem',ctypes.c_size_t),('job_mem',ctypes.c_size_t),('peak_process',ctypes.c_size_t),('peak_job',ctypes.c_size_t)]\n"
-            + "K.OpenProcess.restype=wt.HANDLE;K.CreateJobObjectW.restype=wt.HANDLE;K.ResumeThread.restype=wt.DWORD\n"
+            + "K.OpenProcess.argtypes=[wt.DWORD,wt.BOOL,wt.DWORD];K.OpenProcess.restype=wt.HANDLE\n"
+            + "K.GetExitCodeProcess.argtypes=[wt.HANDLE,ctypes.POINTER(wt.DWORD)];K.GetExitCodeProcess.restype=wt.BOOL\n"
+            + "K.GetProcessTimes.argtypes=[wt.HANDLE,ctypes.POINTER(wt.FILETIME),ctypes.POINTER(wt.FILETIME),ctypes.POINTER(wt.FILETIME),ctypes.POINTER(wt.FILETIME)];K.GetProcessTimes.restype=wt.BOOL\n"
+            + "K.CreateJobObjectW.argtypes=[ctypes.c_void_p,wt.LPCWSTR];K.CreateJobObjectW.restype=wt.HANDLE\n"
+            + "K.SetInformationJobObject.argtypes=[wt.HANDLE,wt.INT,ctypes.c_void_p,wt.DWORD];K.SetInformationJobObject.restype=wt.BOOL\n"
+            + "K.CreateProcessW.argtypes=[wt.LPCWSTR,wt.LPWSTR,ctypes.c_void_p,ctypes.c_void_p,wt.BOOL,wt.DWORD,ctypes.c_void_p,wt.LPCWSTR,ctypes.POINTER(SI),ctypes.POINTER(PI)];K.CreateProcessW.restype=wt.BOOL\n"
+            + "K.AssignProcessToJobObject.argtypes=[wt.HANDLE,wt.HANDLE];K.AssignProcessToJobObject.restype=wt.BOOL\n"
+            + "K.ResumeThread.argtypes=[wt.HANDLE];K.ResumeThread.restype=wt.DWORD\n"
+            + "K.TerminateProcess.argtypes=[wt.HANDLE,wt.UINT];K.TerminateProcess.restype=wt.BOOL\n"
             + "K.CloseHandle.argtypes=[wt.HANDLE];K.CloseHandle.restype=wt.BOOL\n"
             + "def fail(message): raise RuntimeError(message+':'+str(ctypes.get_last_error()))\n"
             + "def owner_alive():\n"
@@ -103,6 +114,7 @@ public final class KoboldLocalTtsManager {
             + " if not ok:return False\n"
             + " ticks=(c.dwHighDateTime<<32)+c.dwLowDateTime\n"
             + " return owner_start>=0 and (ticks//10000)-11644473600000==owner_start\n"
+            + "if not owner_alive():fail('owner-not-alive')\n"
             + "job=K.CreateJobObjectW(None,None)\n"
             + "if not job:fail('job-create')\n"
             + "ji=JI();ji.basic.flags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE\n"
@@ -112,9 +124,10 @@ public final class KoboldLocalTtsManager {
             + " if not K.CreateProcessW(None,cmd,None,None,False,CREATE_SUSPENDED|CREATE_NO_WINDOW,None,sys.argv[1],ctypes.byref(si),ctypes.byref(pi)):fail('child-create')\n"
             + " try:\n"
             + "  if not K.AssignProcessToJobObject(job,pi.process):fail('job-assign')\n"
+            + "  if not owner_alive():fail('owner-exited-before-resume')\n"
             + "  if K.ResumeThread(pi.thread)==0xffffffff:fail('child-resume')\n"
             + " except Exception:\n"
-            + "  K.TerminateProcess(pi.process,1);K.CloseHandle(pi.thread);K.CloseHandle(pi.process);K.CloseHandle(job);raise\n"
+            + "  K.TerminateProcess(pi.process,1);K.CloseHandle(pi.thread);K.CloseHandle(pi.process);raise\n"
             + " K.CloseHandle(pi.thread)\n"
             + " print(str(os.getpid())+' '+str(pi.pid),flush=True)\n"
             + " try:\n"
@@ -733,34 +746,74 @@ public final class KoboldLocalTtsManager {
                 Process bootstrap = new ProcessBuilder(wrapped).redirectError(ProcessBuilder.Redirect.DISCARD).start();
                 BufferedReader output = new BufferedReader(new InputStreamReader(
                         bootstrap.getInputStream(), StandardCharsets.UTF_8));
-                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-                while (!output.ready() && bootstrap.isAlive() && System.nanoTime() < deadline) {
-                    Thread.sleep(25L);
+                try {
+                    CompletableFuture<String> firstLine = new CompletableFuture<>();
+                    Thread reader = new Thread(() -> {
+                        try { firstLine.complete(output.readLine()); }
+                        catch (Exception failure) { firstLine.completeExceptionally(failure); }
+                    }, "ciel-qwen-runner-handshake");
+                    reader.setDaemon(true);
+                    reader.start();
+                    String line;
+                    try {
+                        line = firstLine.get(5, TimeUnit.SECONDS);
+                    } catch (TimeoutException timeout) {
+                        throw new IllegalStateException("hidden-launch-timeout", timeout);
+                    } catch (ExecutionException failure) {
+                        throw new IllegalStateException("hidden-launch-handshake-failed", failure.getCause());
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        throw new IllegalStateException("hidden-launch-interrupted", interrupted);
+                    }
+                    if (line == null || line.isBlank())
+                        throw new IllegalStateException("hidden-launch-no-pid");
+                    String[] pids = line.trim().split("\\s+");
+                    if (pids.length != 2) throw new IllegalStateException("hidden-launch-invalid-ownership");
+                    long supervisorPid;
+                    long childPid;
+                    try {
+                        supervisorPid = Long.parseLong(pids[0]);
+                        childPid = Long.parseLong(pids[1]);
+                    } catch (NumberFormatException malformed) {
+                        throw new IllegalStateException("hidden-launch-invalid-ownership", malformed);
+                    }
+                    ProcessHandle bootstrapHandle = bootstrap.toHandle();
+                    ProcessHandle supervisor = ProcessHandle.of(supervisorPid).orElseThrow(
+                            () -> new IllegalStateException("hidden-launch-supervisor-missing"));
+                    Path bootstrapPath = Path.of(pythonw).toAbsolutePath().normalize();
+                    Path supervisorPath = supervisor.info().command().map(Path::of)
+                            .map(Path::toAbsolutePath).map(Path::normalize).orElse(null);
+                    boolean directSupervisor = supervisorPid == bootstrap.pid();
+                    String supervisorName = supervisorPath == null ? ""
+                            : supervisorPath.getFileName().toString();
+                    boolean pythonSupervisor = supervisorName.equalsIgnoreCase("python.exe")
+                            || supervisorName.equalsIgnoreCase("pythonw.exe");
+                    boolean wrappedSupervisor = !directSupervisor
+                            && supervisor.parent().map(ProcessHandle::pid).orElse(-1L) == bootstrap.pid()
+                            && supervisorPath != null && pythonSupervisor
+                            && (bootstrapPath.getFileName().toString().equalsIgnoreCase(supervisorName)
+                                    || bootstrapPath.getFileName().toString().equalsIgnoreCase("pythonw.exe"));
+                    if (!directSupervisor && !wrappedSupervisor)
+                        throw new IllegalStateException("hidden-launch-supervisor-unrelated");
+                    ProcessHandle child = ProcessHandle.of(childPid).orElseThrow(
+                            () -> new IllegalStateException("hidden-launch-child-missing"));
+                    String expectedExecutable = Path.of(command.get(0)).getFileName().toString();
+                    String actualExecutable = child.info().command()
+                            .map(Path::of).map(Path::getFileName).map(Path::toString).orElse("");
+                    long parentPid = child.parent().map(ProcessHandle::pid).orElse(-1L);
+                    if (!supervisor.isAlive() || !child.isAlive()
+                            || parentPid != supervisor.pid()
+                            || !actualExecutable.equalsIgnoreCase(expectedExecutable)
+                            || childPid != child.pid()) {
+                        throw new IllegalStateException("hidden-launch-child-not-owned:" + parentPid
+                                + ":" + supervisor.pid() + ":" + actualExecutable + ":" + expectedExecutable);
+                    }
+                    return new SupervisorHandle(bootstrapHandle, supervisor, child);
+                } catch (Exception failure) {
+                    try { output.close(); } catch (Exception ignored) {}
+                    if (bootstrap.isAlive()) bootstrap.destroyForcibly();
+                    throw failure;
                 }
-                if (!output.ready()) {
-                    bootstrap.destroyForcibly();
-                    throw new IllegalStateException("hidden-launch-timeout");
-                }
-                String firstLine = output.readLine();
-                if (firstLine == null || firstLine.isBlank()) {
-                    bootstrap.destroyForcibly();
-                    throw new IllegalStateException("hidden-launch-no-pid");
-                }
-                String[] pids = firstLine.trim().split("\\s+");
-                if (pids.length != 2) {
-                    bootstrap.destroyForcibly();
-                    throw new IllegalStateException("hidden-launch-invalid-ownership");
-                }
-                long supervisorPid = Long.parseLong(pids[0]);
-                long childPid = Long.parseLong(pids[1]);
-                output.close();
-                ProcessHandle supervisor = ProcessHandle.of(supervisorPid).orElseThrow();
-                ProcessHandle child = ProcessHandle.of(childPid).orElseThrow();
-                if (!supervisor.isAlive() || !child.isAlive()) {
-                    supervisor.destroyForcibly();
-                    throw new IllegalStateException("hidden-launch-child-not-alive");
-                }
-                return new SupervisorHandle(supervisor, child);
             }
             Process process = new ProcessBuilder(command).directory(workingDirectory.toFile())
                     .redirectOutput(ProcessBuilder.Redirect.DISCARD)
@@ -792,10 +845,12 @@ public final class KoboldLocalTtsManager {
 
     /** Exact supervisor/child pair returned by the Windows bootstrap. */
     private static final class SupervisorHandle implements ProcessHandleLike {
+        private final ProcessHandle bootstrap;
         private final ProcessHandle supervisor;
         private final ProcessHandle child;
 
-        private SupervisorHandle(ProcessHandle supervisor, ProcessHandle child) {
+        private SupervisorHandle(ProcessHandle bootstrap, ProcessHandle supervisor, ProcessHandle child) {
+            this.bootstrap = bootstrap;
             this.supervisor = supervisor;
             this.child = child;
         }
@@ -817,6 +872,9 @@ public final class KoboldLocalTtsManager {
             waitFor(supervisor);
             if (supervisor.isAlive()) supervisor.destroyForcibly();
             if (child.isAlive()) child.destroyForcibly();
+            if (bootstrap.pid() != supervisor.pid() && bootstrap.isAlive()) bootstrap.destroy();
+            waitFor(bootstrap);
+            if (bootstrap.pid() != supervisor.pid() && bootstrap.isAlive()) bootstrap.destroyForcibly();
         }
 
         private static void waitFor(ProcessHandle process) {
