@@ -44,6 +44,8 @@ public final class FixedLineSpeechMaintenanceRegression {
                 "sustained resource pressure did not defer maintenance");
         require("inference-active".equals(FixedLineSpeechMaintenance.blockedReason(ready, false, true)),
                 "active inference did not defer maintenance");
+        require("ups-quiesced".equals(FixedLineSpeechMaintenance.blockedReason(ready, false, false, true)),
+                "confirmed UPS quiesce did not defer maintenance");
         var lines = List.of(new DialogueLine("line-a", "テスト エー。"), new DialogueLine("line-b", "テスト ビー。"), new DialogueLine("line-c", "テスト シー。"));
         Path root = Files.createTempDirectory("ciel-maintenance-policy-").toAbsolutePath();
         System.setProperty("ciel.root", root.toString());

@@ -108,9 +108,10 @@ public final class FixedLineSpeechMaintenance {
 
     private static Readiness readReadiness() {
         SystemMonitor.SystemMetrics metrics = SystemMonitor.getSystemMetrics();
-        ApcUpsService.Snapshot power = ApcUpsService.readSnapshot();
         String category = HabitTrackerService.getCurrentCategory();
-        return new Readiness(Settings.isFixedLineMaintenanceEnabled(), power.utilityKnown(), power.onBattery(),
+        // UPS telemetry is intentionally not a prewarm prerequisite.  The
+        // confirmed quiesce flag remains a separate shutdown safety fence.
+        return new Readiness(Settings.isFixedLineMaintenanceEnabled(), true, false,
                 metrics.isPlayingMedia() || metrics.isStreaming() || metrics.isInFullScreen()
                         || "Media".equalsIgnoreCase(category),
                 ShortTermMemoryService.getMemory().isInGamingSession() || "Gaming".equalsIgnoreCase(category),
@@ -131,8 +132,14 @@ public final class FixedLineSpeechMaintenance {
      * pressure still defer work.
      */
     static String blockedReason(Readiness readiness, boolean resourcePressure, boolean inferenceActive) {
+        return blockedReason(readiness, resourcePressure, inferenceActive, ApcUpsService.isQuiesced());
+    }
+
+    static String blockedReason(Readiness readiness, boolean resourcePressure, boolean inferenceActive,
+                                boolean upsQuiesced) {
         String blocked = blockedReason(readiness);
         if (blocked != null) return blocked;
+        if (upsQuiesced) return "ups-quiesced";
         if (resourcePressure) return "resource-pressure";
         if (inferenceActive) return "inference-active";
         return null;
