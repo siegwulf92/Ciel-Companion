@@ -780,8 +780,9 @@ public final class KoboldLocalTtsManager {
         @Override public void destroyTree() {
             // The child PID was emitted by the supervisor that created it and
             // is never discovered by name or adopted from a listener.  Stop
-            // that exact child first, then the supervisor; the job object in
-            // the supervisor also kills it if the supervisor exits abnormally.
+            // that exact child first, then the supervisor. The supervisor's
+            // cooperative cleanup handles owner loss; hard supervisor loss is
+            // deliberately left to the host-specific acceptance gate.
             if (child.isAlive()) child.destroy();
             waitFor(child);
             if (child.isAlive()) child.destroyForcibly();
