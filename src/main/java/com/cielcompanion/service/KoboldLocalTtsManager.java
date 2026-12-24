@@ -66,6 +66,40 @@ public final class KoboldLocalTtsManager {
     private static final long RETRY_MAX_NANOS = Duration.ofMinutes(1).toNanos();
     private static final long READY_TIMEOUT_MILLIS = 30_000L;
     private static final long READY_TTL_NANOS = Duration.ofSeconds(2).toNanos();
+    /**
+     * Windows launches the hidden bootstrap through pythonw so KoboldCpp does
+     * not create a console window.  Keep that bootstrap alive as a supervisor
+     * instead of detaching immediately: if the JVM disappears, the supervisor
+     * verifies the owning JVM PID and process-start identity, then tears down
+     * the exact child it started when that owner exits or is replaced.
+     * This prevents a normal update/crash from leaving an unowned listener
+     * which a later Ciel instance must refuse to adopt.
+     */
+    private static final String WINDOWS_SUPERVISOR_SCRIPT =
+            "import ctypes,ctypes.wintypes as wt,os,subprocess,sys,time\n"
+            + "owner=int(sys.argv[2]);owner_start=int(sys.argv[3])\n"
+            + "K=ctypes.windll.kernel32;Q=0x1000\n"
+            + "def owner_alive():\n"
+            + "  h=K.OpenProcess(Q,False,owner)\n"
+            + "  if not h: return False\n"
+            + "  code=wt.DWORD();\n"
+            + "  if not K.GetExitCodeProcess(h,ctypes.byref(code)) or code.value!=259: K.CloseHandle(h); return False\n"
+            + "  c=wt.FILETIME();e=wt.FILETIME();k=wt.FILETIME();u=wt.FILETIME()\n"
+            + "  ok=K.GetProcessTimes(h,ctypes.byref(c),ctypes.byref(e),ctypes.byref(k),ctypes.byref(u));K.CloseHandle(h)\n"
+            + "  if not ok: return False\n"
+            + "  ticks=(c.dwHighDateTime<<32)+c.dwLowDateTime\n"
+            + "  return owner_start < 0 or abs((ticks//10000)-11644473600000-owner_start)<=2000\n"
+            + "child=subprocess.Popen(sys.argv[4:],cwd=sys.argv[1],"
+            + "creationflags=0x08000000,stdin=subprocess.DEVNULL,"
+            + "stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL);"
+            + "print(os.getpid(),flush=True);"
+            + "\nwhile child.poll() is None:\n"
+            + "  if not owner_alive():\n"
+            + "      child.terminate();\n"
+            + "      try: child.wait(timeout=2)\n"
+            + "      except subprocess.TimeoutExpired: child.kill()\n"
+            + "      break\n"
+            + "  time.sleep(0.25)";
     private static final Object FILE_CACHE_LOCK = new Object();
     private static ProcessHandleLike managedProcess;
     private static long nextAttemptNanos;
@@ -400,6 +434,8 @@ public final class KoboldLocalTtsManager {
         return ownedProcessAlive && endpointReady;
     }
 
+    static String windowsSupervisorScriptForTests() { return WINDOWS_SUPERVISOR_SCRIPT; }
+
     static List<String> commandFor(Path runner, Path model, URI endpoint) {
         return commandFor(runner, model, model.getParent(), endpoint);
     }
@@ -656,16 +692,32 @@ public final class KoboldLocalTtsManager {
                 if (!pythonw.toLowerCase(Locale.ROOT).endsWith("pythonw.exe")) {
                     throw new IllegalStateException("windowless-pythonw-unavailable");
                 }
-                String script = "import subprocess,sys; p=subprocess.Popen(sys.argv[2:],cwd=sys.argv[1]," 
-                        + "creationflags=0x08000000,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL); print(p.pid,flush=True)";
+                String script = WINDOWS_SUPERVISOR_SCRIPT;
                 List<String> wrapped = new ArrayList<>();
                 wrapped.add(pythonw); wrapped.add("-c"); wrapped.add(script);
-                wrapped.add(workingDirectory.toString()); wrapped.addAll(command);
+                wrapped.add(workingDirectory.toString());
+                wrapped.add(Long.toString(ProcessHandle.current().pid()));
+                wrapped.add(Long.toString(ProcessHandle.current().info().startInstant()
+                        .map(java.time.Instant::toEpochMilli).orElse(-1L)));
+                wrapped.addAll(command);
                 Process bootstrap = new ProcessBuilder(wrapped).redirectError(ProcessBuilder.Redirect.DISCARD).start();
-                if (!bootstrap.waitFor(5, TimeUnit.SECONDS)) { bootstrap.destroyForcibly(); throw new IllegalStateException("hidden-launch-timeout"); }
-                String output = new String(bootstrap.getInputStream().readAllBytes(), StandardCharsets.UTF_8).trim();
-                if (output.isBlank()) throw new IllegalStateException("hidden-launch-no-pid");
-                long pid = Long.parseLong(output.lines().findFirst().orElseThrow());
+                BufferedReader output = new BufferedReader(new InputStreamReader(
+                        bootstrap.getInputStream(), StandardCharsets.UTF_8));
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (!output.ready() && bootstrap.isAlive() && System.nanoTime() < deadline) {
+                    Thread.sleep(25L);
+                }
+                if (!output.ready()) {
+                    bootstrap.destroyForcibly();
+                    throw new IllegalStateException("hidden-launch-timeout");
+                }
+                String firstLine = output.readLine();
+                if (firstLine == null || firstLine.isBlank()) {
+                    bootstrap.destroyForcibly();
+                    throw new IllegalStateException("hidden-launch-no-pid");
+                }
+                long pid = Long.parseLong(firstLine.trim());
+                output.close();
                 return new Handle(ProcessHandle.of(pid).orElseThrow());
             }
             Process process = new ProcessBuilder(command).directory(workingDirectory.toFile())
