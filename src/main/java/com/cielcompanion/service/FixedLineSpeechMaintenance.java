@@ -1,5 +1,6 @@
 package com.cielcompanion.service;
 
+import com.cielcompanion.ai.AIEngine;
 import com.cielcompanion.memory.stwm.ShortTermMemoryService;
 import com.cielcompanion.service.LineManager.DialogueLine;
 import com.cielcompanion.util.ProjectPaths;
@@ -21,6 +22,7 @@ public final class FixedLineSpeechMaintenance {
     private static final long RETRY_DELAY_MS = 15 * 60 * 1000L;
     private static final long POWER_RECHECK_DELAY_MS = 60 * 1000L;
     private static final long CLAIM_RECHECK_DELAY_MS = 30 * 1000L;
+    private static final SystemPressureWindow PRESSURE = new SystemPressureWindow();
 
     private FixedLineSpeechMaintenance() { }
 
@@ -34,7 +36,7 @@ public final class FixedLineSpeechMaintenance {
         LocalDate today = LocalDate.now();
         if (!IN_FLIGHT.compareAndSet(false, true)) return;
         Readiness readiness = readReadiness();
-        String blocked = blockedReason(readiness);
+        String blocked = blockedReason(readiness, resourcePressure(), AIEngine.getActiveTaskCount() > 0);
         if (blocked != null) {
             recordBlocked(today, blocked);
             return;
@@ -61,7 +63,7 @@ public final class FixedLineSpeechMaintenance {
                 ShunaFixedLinePrewarmer.MaintenanceBatchResult result =
                         ShunaFixedLinePrewarmer.runBatchForMaintenance(
                                 store, lines, FixedLineSpeechMaintenance::generate,
-                                () -> blockedReason(readReadiness()) == null,
+                                () -> blockedReason(readReadiness(), resourcePressure(), AIEngine.getActiveTaskCount() > 0) == null,
                                 Settings.getFixedLineMaintenanceMaxLines());
                 String detail = "generated=" + result.generated() + "; missing=" + result.initiallyMissing()
                         + "; pending=" + result.remainingMissing() + "; state=" + result.state();
@@ -106,9 +108,10 @@ public final class FixedLineSpeechMaintenance {
 
     private static Readiness readReadiness() {
         SystemMonitor.SystemMetrics metrics = SystemMonitor.getSystemMetrics();
-        ApcUpsService.Snapshot power = ApcUpsService.readSnapshot();
         String category = HabitTrackerService.getCurrentCategory();
-        return new Readiness(Settings.isFixedLineMaintenanceEnabled(), power.utilityKnown(), power.onBattery(),
+        // UPS telemetry is intentionally not a prewarm prerequisite.  The
+        // confirmed quiesce flag remains a separate shutdown safety fence.
+        return new Readiness(Settings.isFixedLineMaintenanceEnabled(), true, false,
                 metrics.isPlayingMedia() || metrics.isStreaming() || metrics.isInFullScreen()
                         || "Media".equalsIgnoreCase(category),
                 ShortTermMemoryService.getMemory().isInGamingSession() || "Gaming".equalsIgnoreCase(category),
@@ -118,12 +121,33 @@ public final class FixedLineSpeechMaintenance {
     static String blockedReason(Readiness readiness) {
         if (!readiness.enabled()) return "disabled";
         if (!readiness.cacheConfigured()) return "cache-store-unconfigured";
-        if (!readiness.utilityKnown()) return "power-unknown";
-        if (readiness.onBattery()) return "on-battery";
-        if (readiness.media()) return "media-active";
-        if (readiness.gaming()) return "gaming-active";
         if (readiness.speaking()) return "speech-active";
         return null;
+    }
+
+    /**
+     * Silent fixed-line prewarming is background preparation, not user-facing
+     * speech.  Media/fullscreen/gaming and stale or unknown UPS telemetry must
+     * not suppress it; active speech, inference, or sustained measured memory
+     * pressure still defer work.
+     */
+    static String blockedReason(Readiness readiness, boolean resourcePressure, boolean inferenceActive) {
+        return blockedReason(readiness, resourcePressure, inferenceActive, ApcUpsService.isQuiesced());
+    }
+
+    static String blockedReason(Readiness readiness, boolean resourcePressure, boolean inferenceActive,
+                                boolean upsQuiesced) {
+        String blocked = blockedReason(readiness);
+        if (blocked != null) return blocked;
+        if (upsQuiesced) return "ups-quiesced";
+        if (resourcePressure) return "resource-pressure";
+        if (inferenceActive) return "inference-active";
+        return null;
+    }
+
+    private static boolean resourcePressure() {
+        SystemMonitor.SystemMetrics metrics = SystemMonitor.getSystemMetrics();
+        return PRESSURE.observe(metrics.cpuLoadPercent(), metrics.memoryUsagePercent(), System.currentTimeMillis());
     }
 
     static String ledgerState(ShunaFixedLinePrewarmer.MaintenanceBatchResult result) {
