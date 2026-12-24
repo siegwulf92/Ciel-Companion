@@ -79,27 +79,30 @@ public final class KoboldLocalTtsManager {
             "import ctypes,ctypes.wintypes as wt,os,subprocess,sys,time\n"
             + "owner=int(sys.argv[2]);owner_start=int(sys.argv[3])\n"
             + "K=ctypes.windll.kernel32;Q=0x1000\n"
+            + "K.OpenProcess.restype=wt.HANDLE\n"
+            + "K.CloseHandle.argtypes=[wt.HANDLE];K.CloseHandle.restype=wt.BOOL\n"
             + "def owner_alive():\n"
             + "  h=K.OpenProcess(Q,False,owner)\n"
             + "  if not h: return False\n"
-            + "  code=wt.DWORD();\n"
+            + "  code=wt.DWORD()\n"
             + "  if not K.GetExitCodeProcess(h,ctypes.byref(code)) or code.value!=259: K.CloseHandle(h); return False\n"
             + "  c=wt.FILETIME();e=wt.FILETIME();k=wt.FILETIME();u=wt.FILETIME()\n"
             + "  ok=K.GetProcessTimes(h,ctypes.byref(c),ctypes.byref(e),ctypes.byref(k),ctypes.byref(u));K.CloseHandle(h)\n"
             + "  if not ok: return False\n"
             + "  ticks=(c.dwHighDateTime<<32)+c.dwLowDateTime\n"
-            + "  return owner_start < 0 or abs((ticks//10000)-11644473600000-owner_start)<=2000\n"
-            + "child=subprocess.Popen(sys.argv[4:],cwd=sys.argv[1],"
-            + "creationflags=0x08000000,stdin=subprocess.DEVNULL,"
-            + "stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL);"
-            + "print(os.getpid(),flush=True);"
-            + "\nwhile child.poll() is None:\n"
-            + "  if not owner_alive():\n"
-            + "      child.terminate();\n"
-            + "      try: child.wait(timeout=2)\n"
-            + "      except subprocess.TimeoutExpired: child.kill()\n"
-            + "      break\n"
-            + "  time.sleep(0.25)";
+            + "  return owner_start >= 0 and (ticks//10000)-11644473600000==owner_start\n"
+            + "child=subprocess.Popen(sys.argv[4:],cwd=sys.argv[1],creationflags=0x08000000,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)\n"
+            + "print(str(os.getpid())+' '+str(child.pid),flush=True)\n"
+            + "try:\n"
+            + "  while child.poll() is None:\n"
+            + "    if not owner_alive(): break\n"
+            + "    time.sleep(0.25)\n"
+            + "finally:\n"
+            + "  if child.poll() is None:\n"
+            + "    child.terminate()\n"
+            + "    try: child.wait(timeout=2)\n"
+            + "    except subprocess.TimeoutExpired: child.kill()\n"
+            + "";
     private static final Object FILE_CACHE_LOCK = new Object();
     private static ProcessHandleLike managedProcess;
     private static long nextAttemptNanos;
@@ -716,9 +719,21 @@ public final class KoboldLocalTtsManager {
                     bootstrap.destroyForcibly();
                     throw new IllegalStateException("hidden-launch-no-pid");
                 }
-                long pid = Long.parseLong(firstLine.trim());
+                String[] pids = firstLine.trim().split("\\s+");
+                if (pids.length != 2) {
+                    bootstrap.destroyForcibly();
+                    throw new IllegalStateException("hidden-launch-invalid-ownership");
+                }
+                long supervisorPid = Long.parseLong(pids[0]);
+                long childPid = Long.parseLong(pids[1]);
                 output.close();
-                return new Handle(ProcessHandle.of(pid).orElseThrow());
+                ProcessHandle supervisor = ProcessHandle.of(supervisorPid).orElseThrow();
+                ProcessHandle child = ProcessHandle.of(childPid).orElseThrow();
+                if (!supervisor.isAlive() || !child.isAlive()) {
+                    supervisor.destroyForcibly();
+                    throw new IllegalStateException("hidden-launch-child-not-alive");
+                }
+                return new SupervisorHandle(supervisor, child);
             }
             Process process = new ProcessBuilder(command).directory(workingDirectory.toFile())
                     .redirectOutput(ProcessBuilder.Redirect.DISCARD)
@@ -744,6 +759,45 @@ public final class KoboldLocalTtsManager {
             if (process.isAlive()) process.destroyForcibly();
             for (ProcessHandle child : descendants) {
                 if (child.isAlive()) child.destroyForcibly();
+            }
+        }
+    }
+
+    /** Exact supervisor/child pair returned by the Windows bootstrap. */
+    private static final class SupervisorHandle implements ProcessHandleLike {
+        private final ProcessHandle supervisor;
+        private final ProcessHandle child;
+
+        private SupervisorHandle(ProcessHandle supervisor, ProcessHandle child) {
+            this.supervisor = supervisor;
+            this.child = child;
+        }
+
+        @Override public boolean isAlive() { return child.isAlive(); }
+
+        @Override public void destroy() { destroyTree(); }
+
+        @Override public void destroyTree() {
+            // The child PID was emitted by the supervisor that created it and
+            // is never discovered by name or adopted from a listener.  Stop
+            // that exact child first, then the supervisor; the job object in
+            // the supervisor also kills it if the supervisor exits abnormally.
+            if (child.isAlive()) child.destroy();
+            waitFor(child);
+            if (child.isAlive()) child.destroyForcibly();
+            if (supervisor.isAlive()) supervisor.destroy();
+            waitFor(supervisor);
+            if (supervisor.isAlive()) supervisor.destroyForcibly();
+            if (child.isAlive()) child.destroyForcibly();
+        }
+
+        private static void waitFor(ProcessHandle process) {
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            while (process.isAlive() && System.nanoTime() < deadline) {
+                try { Thread.sleep(50L); } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
             }
         }
     }

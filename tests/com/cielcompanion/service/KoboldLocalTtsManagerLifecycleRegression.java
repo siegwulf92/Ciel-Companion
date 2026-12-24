@@ -28,8 +28,12 @@ public final class KoboldLocalTtsManagerLifecycleRegression {
                 "wildcard listener must not be treated as an owned endpoint");
         require(script.contains("child.terminate()") && script.contains("child.kill()"),
                 "supervisor must clean its own child without a blanket process kill");
-        require(script.contains("print(os.getpid(),flush=True)"),
-                "launcher must return the supervisor identity, not an unowned child PID");
+        require(script.contains("owner_start >= 0") && script.contains("==owner_start"),
+                "unknown or reused owner timestamps must fail closed");
+        require(!script.contains("<=2000") && !script.contains("owner_start < 0"),
+                "owner identity must not use a tolerance or accept unknown start time");
+        require(script.contains("str(os.getpid())+' '+str(child.pid)"),
+                "launcher must return both exact supervisor and child identities");
 
         Class<?> launcherType = Class.forName(
                 "com.cielcompanion.service.KoboldLocalTtsManager$DefaultLauncher");
@@ -70,12 +74,17 @@ public final class KoboldLocalTtsManagerLifecycleRegression {
                 .redirectError(ProcessBuilder.Redirect.DISCARD).start();
         try (BufferedReader lines = new BufferedReader(new InputStreamReader(
                 supervisor.getInputStream(), StandardCharsets.UTF_8))) {
-            require(lines.readLine() != null, "owner-loss fixture supervisor must publish its PID");
+            String[] ids = lines.readLine().trim().split("\\s+");
+            require(ids.length == 2, "owner-loss fixture supervisor must publish supervisor and child PIDs");
+            long childPid = Long.parseLong(ids[1]);
             owner.destroyForcibly();
             require(owner.waitFor(2, java.util.concurrent.TimeUnit.SECONDS),
                     "owner-loss fixture must actually terminate its owner");
             require(supervisor.waitFor(5, java.util.concurrent.TimeUnit.SECONDS),
                     "supervisor must stop and clean its child after exact owner exit");
+            Thread.sleep(250L);
+            require(!ProcessHandle.of(childPid).map(ProcessHandle::isAlive).orElse(false),
+                    "owner-loss supervisor must not orphan the exact child it launched");
         } finally {
             if (owner.isAlive()) owner.destroyForcibly();
             if (supervisor.isAlive()) supervisor.destroyForcibly();
