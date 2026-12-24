@@ -166,6 +166,8 @@ public final class KoboldLocalTtsManagerLifecycleRegression {
                 portSupervisor.getInputStream(), StandardCharsets.UTF_8))) {
             String[] ids = lines.readLine().trim().split("\\s+");
             require(ids.length == 2, "port fixture supervisor must publish exact identities");
+            long supervisorPid = Long.parseLong(ids[0]);
+            long childPid = Long.parseLong(ids[1]);
             boolean listening = false;
             long listenDeadline = System.nanoTime() + 3_000_000_000L;
             while (!listening && System.nanoTime() < listenDeadline) {
@@ -177,11 +179,24 @@ public final class KoboldLocalTtsManagerLifecycleRegression {
                 }
             }
             require(listening, "owned child must bind the requested loopback port before owner loss");
-            portOwner.destroyForcibly();
-            require(portOwner.waitFor(2, java.util.concurrent.TimeUnit.SECONDS),
-                    "port fixture owner must actually terminate");
-            require(portSupervisor.waitFor(5, java.util.concurrent.TimeUnit.SECONDS),
-                    "port fixture supervisor must stop after owner loss");
+            Process foreign = new ProcessBuilder("powershell.exe", "-NoProfile", "-Command",
+                    "Start-Sleep -Seconds 30").start();
+            try {
+                require(ProcessHandle.of(supervisorPid).map(ProcessHandle::isAlive).orElse(false),
+                        "direct supervisor-death fixture must expose a live supervisor");
+                ProcessHandle.of(supervisorPid).orElseThrow().destroyForcibly();
+                require(!ProcessHandle.of(supervisorPid).map(ProcessHandle::isAlive).orElse(false),
+                        "direct supervisor-death fixture must terminate the exact supervisor");
+                require(portSupervisor.waitFor(5, java.util.concurrent.TimeUnit.SECONDS),
+                        "bootstrap wrapper must exit after its supervisor child dies");
+                Thread.sleep(250L);
+                require(!ProcessHandle.of(childPid).map(ProcessHandle::isAlive).orElse(false),
+                        "job close on direct supervisor death must reap the exact child");
+                require(foreign.isAlive(),
+                        "direct supervisor cleanup must leave an unrelated process alive");
+            } finally {
+                if (foreign.isAlive()) foreign.destroyForcibly();
+            }
             boolean rebound = false;
             long rebindDeadline = System.nanoTime() + 5_000_000_000L;
             while (!rebound && System.nanoTime() < rebindDeadline) {
