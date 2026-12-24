@@ -212,10 +212,63 @@ public final class KoboldLocalTtsManagerLifecycleRegression {
             if (portOwner.isAlive()) portOwner.destroyForcibly();
             if (portSupervisor.isAlive()) portSupervisor.destroyForcibly();
         }
+
+        runWrappedBootstrapDeathFixture(script);
         System.out.println("Kobold lifecycle regression passed: supervisor identity, PID-reuse fence, job-owned cleanup, restart and post-owner-loss port release.");
     }
 
     private static String quotePython(String value) {
         return "'" + value.replace("'", "\\'") + "'";
+    }
+
+    private static void runWrappedBootstrapDeathFixture(String script) throws Exception {
+        int port;
+        try (ServerSocket reserved = new ServerSocket(0, 50, java.net.InetAddress.getLoopbackAddress())) {
+            port = reserved.getLocalPort();
+        }
+        Process owner = new ProcessBuilder("powershell.exe", "-NoProfile", "-Command",
+                "Start-Sleep -Seconds 30").start();
+        Process foreign = new ProcessBuilder("powershell.exe", "-NoProfile", "-Command",
+                "Start-Sleep -Seconds 30").start();
+        String listener = "import socket,time;s=socket.socket();s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1);s.bind(('127.0.0.1',"
+                + port + "));s.listen(1);time.sleep(30)";
+        Process wrapper = new ProcessBuilder(ProjectPaths.pythonBackgroundExecutable(), "-c", script,
+                ".", Long.toString(owner.pid()),
+                Long.toString(owner.info().startInstant().map(java.time.Instant::toEpochMilli).orElse(-1L)),
+                ProjectPaths.pythonBackgroundExecutable(), "-c", listener)
+                .redirectError(ProcessBuilder.Redirect.DISCARD).start();
+        try (BufferedReader lines = new BufferedReader(new InputStreamReader(
+                wrapper.getInputStream(), StandardCharsets.UTF_8))) {
+            String[] ids = lines.readLine().trim().split("\\s+");
+            require(ids.length == 2, "wrapped-death fixture must publish exact identities");
+            long supervisorPid = Long.parseLong(ids[0]);
+            long childPid = Long.parseLong(ids[1]);
+            boolean listening = false;
+            long deadline = System.nanoTime() + 3_000_000_000L;
+            while (!listening && System.nanoTime() < deadline) {
+                try (Socket socket = new Socket()) {
+                    socket.connect(new InetSocketAddress("127.0.0.1", port), 100);
+                    listening = true;
+                } catch (java.io.IOException ignored) { Thread.sleep(50L); }
+            }
+            require(listening, "wrapped-death fixture child must bind before wrapper death");
+            wrapper.destroyForcibly();
+            require(wrapper.waitFor(2, java.util.concurrent.TimeUnit.SECONDS),
+                    "wrapped bootstrap must terminate when explicitly killed");
+            require(ProcessHandle.of(supervisorPid).map(p -> p.onExit()).orElseThrow()
+                    .get(5, java.util.concurrent.TimeUnit.SECONDS) != null,
+                    "wrapped supervisor must exit after its bootstrap parent dies");
+            Thread.sleep(250L);
+            require(!ProcessHandle.of(childPid).map(ProcessHandle::isAlive).orElse(false),
+                    "wrapped bootstrap death must close the supervisor job and reap its child");
+            require(foreign.isAlive(), "wrapped bootstrap cleanup must leave foreign process alive");
+            try (ServerSocket rebound = new ServerSocket()) {
+                rebound.bind(new InetSocketAddress("127.0.0.1", port));
+            }
+        } finally {
+            if (owner.isAlive()) owner.destroyForcibly();
+            if (foreign.isAlive()) foreign.destroyForcibly();
+            if (wrapper.isAlive()) wrapper.destroyForcibly();
+        }
     }
 }

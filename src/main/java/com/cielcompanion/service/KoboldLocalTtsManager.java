@@ -108,7 +108,7 @@ public final class KoboldLocalTtsManager {
             + " h=K.OpenProcess(Q,False,pid)\n"
             + " if not h:return -1\n"
             + " c=wt.FILETIME();e=wt.FILETIME();k=wt.FILETIME();u=wt.FILETIME()\n"
-            + " ok=K.GetProcessTimes(h,ctypes.byref(c),ctypes.byref(e),ctypes.byref(k),ctypes.byref(u));K.CloseHandle(h)\n"
+            + " code=wt.DWORD();ok=K.GetProcessTimes(h,ctypes.byref(c),ctypes.byref(e),ctypes.byref(k),ctypes.byref(u)) and K.GetExitCodeProcess(h,ctypes.byref(code)) and code.value==259;K.CloseHandle(h)\n"
             + " if not ok:return -1\n"
             + " return ((c.dwHighDateTime<<32)+c.dwLowDateTime)//10000-11644473600000\n"
             + "def owner_alive():\n"
@@ -872,7 +872,10 @@ public final class KoboldLocalTtsManager {
             this.child = child;
         }
 
-        @Override public boolean isAlive() { return child.isAlive(); }
+        @Override public boolean isAlive() {
+            return supervisor.isAlive() && child.isAlive()
+                    && (bootstrap.pid() == supervisor.pid() || bootstrap.isAlive());
+        }
 
         @Override public void destroy() { destroyTree(); }
 
