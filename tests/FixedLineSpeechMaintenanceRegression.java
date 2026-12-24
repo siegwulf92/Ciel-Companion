@@ -2,20 +2,63 @@ package com.cielcompanion.service;
 
 import com.cielcompanion.service.LineManager.DialogueLine;
 import com.cielcompanion.service.ShunaFixedLinePrewarmer.MaintenanceBatchResult;
+import java.io.ByteArrayOutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public final class FixedLineSpeechMaintenanceRegression {
+    private static void putInt(ByteArrayOutputStream out, int value) {
+        out.write(value & 0xff); out.write((value >>> 8) & 0xff);
+        out.write((value >>> 16) & 0xff); out.write((value >>> 24) & 0xff);
+    }
+
+    private static byte[] silentWav() {
+        int samples = 120;
+        ByteArrayOutputStream out = new ByteArrayOutputStream(44 + samples * 2);
+        out.writeBytes(new byte[]{'R','I','F','F'}); putInt(out, 36 + samples * 2);
+        out.writeBytes(new byte[]{'W','A','V','E','f','m','t',' '}); putInt(out, 16);
+        out.write(1); out.write(0); out.write(1); out.write(0); putInt(out, 24000); putInt(out, 48000);
+        out.write(2); out.write(0); out.write(16); out.write(0);
+        out.writeBytes(new byte[]{'d','a','t','a'}); putInt(out, samples * 2);
+        out.writeBytes(new byte[samples * 2]);
+        return out.toByteArray();
+    }
+
     public static void main(String[] args) throws Exception {
         FixedLineSpeechMaintenance.Readiness ready = new FixedLineSpeechMaintenance.Readiness(true, true, false, false, false, false, true);
-        require(FixedLineSpeechMaintenance.blockedReason(ready) == null, "ready state blocked");
-        require("power-unknown".equals(FixedLineSpeechMaintenance.blockedReason(new FixedLineSpeechMaintenance.Readiness(true, false, false, false, false, false, true))), "unknown power accepted");
-        require("media-active".equals(FixedLineSpeechMaintenance.blockedReason(new FixedLineSpeechMaintenance.Readiness(true, true, false, true, false, false, true))), "media not deferred");
-        require("gaming-active".equals(FixedLineSpeechMaintenance.blockedReason(new FixedLineSpeechMaintenance.Readiness(true, true, false, false, true, false, true))), "gaming not deferred");
+        require(FixedLineSpeechMaintenance.blockedReason(ready, false, false) == null, "ready state blocked");
+        require(FixedLineSpeechMaintenance.blockedReason(
+                new FixedLineSpeechMaintenance.Readiness(true, false, false, false, false, false, true), false, false) == null,
+                "unknown UPS telemetry incorrectly blocked silent prewarm");
+        require(FixedLineSpeechMaintenance.blockedReason(
+                new FixedLineSpeechMaintenance.Readiness(true, true, false, true, false, false, true), false, false) == null,
+                "active media incorrectly blocked silent prewarm");
+        require(FixedLineSpeechMaintenance.blockedReason(
+                new FixedLineSpeechMaintenance.Readiness(true, true, false, false, true, true, true), false, false) .equals("speech-active"),
+                "active speech did not defer maintenance");
+        require("resource-pressure".equals(FixedLineSpeechMaintenance.blockedReason(ready, true, false)),
+                "sustained resource pressure did not defer maintenance");
+        require("inference-active".equals(FixedLineSpeechMaintenance.blockedReason(ready, false, true)),
+                "active inference did not defer maintenance");
         var lines = List.of(new DialogueLine("line-a", "テスト エー。"), new DialogueLine("line-b", "テスト ビー。"), new DialogueLine("line-c", "テスト シー。"));
+        Path root = Files.createTempDirectory("ciel-maintenance-policy-").toAbsolutePath();
+        System.setProperty("ciel.root", root.toString());
+        System.setProperty("ciel.fixedLineCache.voiceId", "shuna-qwen-phonokana");
+        System.setProperty("ciel.fixedLineCache.modelSha256", "a".repeat(64));
+        System.setProperty("ciel.fixedLineCache.referenceSha256", "b".repeat(64));
+        Path store = root.resolve(".local/shuna-fixed-lines");
+        System.setProperty("ciel.fixedLineCacheStore", store.toString());
+        AtomicInteger productionCalls = new AtomicInteger();
+        var production = ShunaFixedLinePrewarmer.runOnceForTests(store, List.of(lines.get(0)), text -> {
+            productionCalls.incrementAndGet(); return silentWav();
+        }, () -> FixedLineSpeechMaintenance.blockedReason(
+                new FixedLineSpeechMaintenance.Readiness(true, false, false, true, true, false, true), false, false) == null);
+        require("generated".equals(production.state()) && productionCalls.get() == 1,
+                "production prewarm entry did not proceed during media/unknown UPS");
         var noOp = FixedLineSpeechMaintenance.planForTests(lines, Set.of("line-a", "line-b", "line-c"), 2, (line, path) -> { throw new AssertionError("cache miss generated"); });
         require(noOp.generated() == 0 && noOp.missing() == 0, "valid cache was not a no-op");
         var bounded = FixedLineSpeechMaintenance.planForTests(lines, Set.of("line-a"), 2, (line, path) -> {
@@ -50,10 +93,8 @@ public final class FixedLineSpeechMaintenanceRegression {
         long failedRetry = FixedLineSpeechMaintenance.nextCheckAfter(java.time.LocalDate.now(), now,
                 "failed", 0);
         require(failedRetry >= now + 15 * 60 * 1000L, "failed batch retried too quickly");
-        require(FixedLineSpeechMaintenance.blockedRetryDelay("power-unknown") <= 60 * 1000L,
-                "unknown power retry exceeded one minute");
-        require(FixedLineSpeechMaintenance.blockedRetryDelay("media-active") >= 15 * 60 * 1000L,
-                "media guard retry was shortened");
+        require(FixedLineSpeechMaintenance.blockedRetryDelay("resource-pressure") >= 15 * 60 * 1000L,
+                "resource pressure retry was shortened");
         String maintenanceSource = Files.readString(Path.of(
                 "src/main/java/com/cielcompanion/service/FixedLineSpeechMaintenance.java"));
         require(maintenanceSource.contains("KoboldLocalTtsService.generateWavForPrewarm(text)"),
