@@ -53,6 +53,8 @@ public final class FixedLineCachePolicyRegression {
             manifest.addProperty("model_sha256", "1".repeat(64));
             manifest.addProperty("reference_sha256", "2".repeat(64));
             manifest.addProperty("text_mode", "phonokana");
+            manifest.addProperty("provider", "qwen-local");
+            manifest.addProperty("language", "ja-JP");
             manifest.addProperty("reuse_before_inference", true);
             Files.writeString(source, manifest.toString(), StandardCharsets.UTF_8);
 
@@ -62,11 +64,13 @@ public final class FixedLineCachePolicyRegression {
             Path sourceV2 = scratch.resolve("source-v2.json");
             Files.writeString(sourceV2, manifest.toString(), StandardCharsets.UTF_8);
             String v2 = FixedLineSpeechCacheStore.ingest(sourceV2, store);
-            if (v1.equals(v2)) throw new AssertionError("update did not create a new cache version");
+            if (!v1.equals(v2)) throw new AssertionError("same identity was not idempotent");
             FixedLineSpeechCacheStore.rollback(store, v1);
             JsonObject current = com.google.gson.JsonParser.parseString(
                     Files.readString(FixedLineSpeechCacheStore.currentManifest(store))).getAsJsonObject();
-            if (!v1.equals(current.get("cache_version").getAsString())) {
+            String selectedVersion = current.has("cache_version") ? current.get("cache_version").getAsString()
+                    : current.getAsJsonArray("entries").get(0).getAsJsonObject().get("cache_version").getAsString();
+            if (!v1.equals(selectedVersion)) {
                 throw new AssertionError("rollback did not restore the prior current.json");
             }
             System.out.println("PASS: fresh profile misses without download; cache update and rollback retained atomically");

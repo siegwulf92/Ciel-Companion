@@ -97,16 +97,18 @@ public final class ShunaFixedLinePrewarmerRegression {
         upgradedDocument.getAsJsonArray("entries").get(0).getAsJsonObject().addProperty("provider", "azure");
         Files.writeString(store.resolve("current.json"), upgradedDocument.toString());
         var identityRepair = ShunaFixedLinePrewarmer.runOnceForTests(store, lines, generator, () -> true);
-        if (!"generated".equals(identityRepair.state()) || calls.get() != 4) {
-            throw new AssertionError("mixed-provider identity was accepted");
+        if (!"failed".equals(identityRepair.state()) || calls.get() != 4) {
+            throw new AssertionError("mixed-provider identity was not rejected atomically: " + identityRepair + " calls=" + calls.get());
         }
+        upgradedDocument.getAsJsonArray("entries").get(0).getAsJsonObject().addProperty("provider", "qwen-local");
+        Files.writeString(store.resolve("current.json"), upgradedDocument.toString());
 
         // Corruption invalidates the matching entry and causes exactly one bounded repair.
         var current = com.google.gson.JsonParser.parseString(Files.readString(store.resolve("current.json"))).getAsJsonObject();
         String wav = current.getAsJsonArray("entries").get(0).getAsJsonObject().get("wav").getAsString();
         Files.write(root.resolve(wav), new byte[]{1, 2, 3});
         var repaired = ShunaFixedLinePrewarmer.runOnceForTests(store, lines, generator, () -> true);
-        if (!"generated".equals(repaired.state()) || calls.get() != 5) throw new AssertionError("corrupt repair failed");
+        if (!"generated".equals(repaired.state()) || calls.get() != 5) throw new AssertionError("corrupt repair failed: " + repaired + " calls=" + calls.get());
 
         // A same-version directory can be corrupt even when its index entry
         // still looks valid.  The writer must quarantine that exact directory

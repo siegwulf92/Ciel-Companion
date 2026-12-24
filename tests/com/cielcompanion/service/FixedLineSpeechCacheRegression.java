@@ -55,6 +55,8 @@ public final class FixedLineSpeechCacheRegression {
             manifest.addProperty("model_sha256", "92641A8022D521EFD79A5DB45E952589B3F2B781680F9ABFCF26F075D37B86C6");
             manifest.addProperty("reference_sha256", "D268CEDAB88BCC81A04EE9DFE5BEC563C7FEB7622E4311CF260B28E248229D0E");
             manifest.addProperty("text_mode", "phonokana");
+            manifest.addProperty("provider", "qwen-local");
+            manifest.addProperty("language", "ja-JP");
             manifest.addProperty("reuse_before_inference", true);
             Path manifestPath = fixtureDir.resolve("manifest.json");
             Files.writeString(manifestPath, manifest.toString(), StandardCharsets.UTF_8);
