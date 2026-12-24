@@ -6,6 +6,9 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.nio.file.Path;
 import java.net.URI;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
@@ -26,13 +29,19 @@ public final class KoboldLocalTtsManagerLifecycleRegression {
                 "approved loopback endpoint must remain valid");
         require(!KoboldLocalTtsManager.validLoopbackEndpoint(URI.create("http://0.0.0.0:5119")),
                 "wildcard listener must not be treated as an owned endpoint");
-        require(script.contains("child.terminate()") && script.contains("child.kill()"),
-                "supervisor must clean its own child without a blanket process kill");
-        require(script.contains("owner_start >= 0") && script.contains("==owner_start"),
+        require(script.contains("CreateJobObjectW") && script.contains("KILL_ON_JOB_CLOSE"),
+                "supervisor must own the child with a kill-on-close job");
+        require(script.contains("CREATE_SUSPENDED") && script.contains("AssignProcessToJobObject")
+                        && script.contains("ResumeThread"),
+                "supervisor must assign before resume and fail closed on launch errors");
+        require(script.contains("TerminateProcess(pi.process,1)") && script.contains("CloseHandle(job)"),
+                "supervisor must clean exact child/job handles on failure and exit");
+        require((script.contains("owner_start >= 0") || script.contains("owner_start>=0"))
+                        && script.contains("==owner_start"),
                 "unknown or reused owner timestamps must fail closed");
         require(!script.contains("<=2000") && !script.contains("owner_start < 0"),
                 "owner identity must not use a tolerance or accept unknown start time");
-        require(script.contains("str(os.getpid())+' '+str(child.pid)"),
+        require(script.contains("str(os.getpid())+' '+str(pi.pid)"),
                 "launcher must return both exact supervisor and child identities");
 
         Class<?> launcherType = Class.forName(
@@ -89,6 +98,55 @@ public final class KoboldLocalTtsManagerLifecycleRegression {
             if (owner.isAlive()) owner.destroyForcibly();
             if (supervisor.isAlive()) supervisor.destroyForcibly();
         }
-        System.out.println("Kobold lifecycle regression passed: supervisor identity, PID-reuse fence, foreign endpoint rejection, cleanup and restart.");
+
+        int port;
+        try (ServerSocket reserved = new ServerSocket(0, 50, java.net.InetAddress.getLoopbackAddress())) {
+            port = reserved.getLocalPort();
+        }
+        Process portOwner = new ProcessBuilder("powershell.exe", "-NoProfile", "-Command",
+                "Start-Sleep -Seconds 30").start();
+        String listener = "import socket,time;s=socket.socket();s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1);s.bind(('127.0.0.1',"
+                + port + "));s.listen(1);time.sleep(30)";
+        Process portSupervisor = new ProcessBuilder(ProjectPaths.pythonBackgroundExecutable(), "-c", script,
+                ".", Long.toString(portOwner.pid()),
+                Long.toString(portOwner.info().startInstant().map(java.time.Instant::toEpochMilli).orElse(-1L)),
+                ProjectPaths.pythonBackgroundExecutable(), "-c", listener)
+                .redirectError(ProcessBuilder.Redirect.DISCARD).start();
+        try (BufferedReader lines = new BufferedReader(new InputStreamReader(
+                portSupervisor.getInputStream(), StandardCharsets.UTF_8))) {
+            String[] ids = lines.readLine().trim().split("\\s+");
+            require(ids.length == 2, "port fixture supervisor must publish exact identities");
+            boolean listening = false;
+            long listenDeadline = System.nanoTime() + 3_000_000_000L;
+            while (!listening && System.nanoTime() < listenDeadline) {
+                try (Socket socket = new Socket()) {
+                    socket.connect(new InetSocketAddress("127.0.0.1", port), 100);
+                    listening = true;
+                } catch (java.io.IOException ignored) {
+                    Thread.sleep(50L);
+                }
+            }
+            require(listening, "owned child must bind the requested loopback port before owner loss");
+            portOwner.destroyForcibly();
+            require(portOwner.waitFor(2, java.util.concurrent.TimeUnit.SECONDS),
+                    "port fixture owner must actually terminate");
+            require(portSupervisor.waitFor(5, java.util.concurrent.TimeUnit.SECONDS),
+                    "port fixture supervisor must stop after owner loss");
+            boolean rebound = false;
+            long rebindDeadline = System.nanoTime() + 5_000_000_000L;
+            while (!rebound && System.nanoTime() < rebindDeadline) {
+                try (ServerSocket socket = new ServerSocket()) {
+                    socket.bind(new InetSocketAddress("127.0.0.1", port));
+                    rebound = true;
+                } catch (java.net.BindException stillBound) {
+                    Thread.sleep(50L);
+                }
+            }
+            require(rebound, "exact child port must be released before a fresh owner can bind");
+        } finally {
+            if (portOwner.isAlive()) portOwner.destroyForcibly();
+            if (portSupervisor.isAlive()) portSupervisor.destroyForcibly();
+        }
+        System.out.println("Kobold lifecycle regression passed: supervisor identity, PID-reuse fence, job-owned cleanup, restart and post-owner-loss port release.");
     }
 }
