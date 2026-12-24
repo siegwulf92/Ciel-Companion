@@ -150,12 +150,18 @@ public class SpeechService {
 
                 if (isMediaActive && !isGamingActive) {
                     if (deferMediaPause) {
-                        // Generated media commentary may take several seconds
-                        // to synthesize. Keep playback running while it is
-                        // prepared; the verified pause is requested by the
-                        // audio backend immediately before clip.start().
+                        // Keep playback running while synthesis proceeds, but
+                        // require a read-only native identity/timeline first.
+                        // The final pause still happens immediately before
+                        // playback and is bound to this same media item by the
+                        // transport preflight file.
+                        if (!HabitTrackerService.verifyMediaSessionForSpeech()) {
+                            mediaPauseFailedForSpeech = true;
+                            System.out.println("[Media Transport] Deferring commentary: native identity/timeline unavailable.");
+                            return false;
+                        }
                         mediaPauseDeferredForSpeech = true;
-                        System.out.println("[Media Transport] Deferring pause until provider audio is ready.");
+                        System.out.println("[Media Transport] Verified media identity; deferring pause until provider audio is ready.");
                     } else {
                         mediaWasPausedForSpeech = HabitTrackerService.pauseMediaForSpeech();
                         System.out.println("[Media Transport] Speech owns pause=" + mediaWasPausedForSpeech);
@@ -622,11 +628,8 @@ public class SpeechService {
                     }
 
                     if (!hasEnqueued) {
-                        // All utterances over active media use the same final
-                        // handoff. Wait for provider audio first, then let the
-                        // audio backend verify the pause immediately before
-                        // its speaker wake pre-roll. This avoids freezing
-                        // playback while TTS is still being generated.
+                        // Preflight identity read-only; pause is still delayed
+                        // until the already-rendered WAV is ready.
                         boolean ownsMediaPause = enqueueSpeech(true);
                         hasEnqueued = true;
                         // Never speak over active media when pause was not

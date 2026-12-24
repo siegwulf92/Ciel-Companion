@@ -829,6 +829,8 @@ public class HabitTrackerService {
     }
 
     public static boolean pauseMediaForSpeech() { return mediaTransport("pause",true); }
+    /** Read-only native identity/timeline preflight; never pauses or focuses a player. */
+    public static boolean verifyMediaSessionForSpeech() { return mediaTransport("status",false); }
     public static void resumeMediaAfterSpeech() { mediaTransport("resume",false); }
     /** True when the latest media observation already confirms the player is paused. */
     public static boolean isMediaPlaybackPaused() { return "PAUSED".equalsIgnoreCase(cachedPlaybackState); }
@@ -856,7 +858,10 @@ public class HabitTrackerService {
                 +" reason="+(result.has("reason")?result.get("reason").getAsString():"state verified"));
             boolean success = process.exitValue()==0 && confirmed && (!requireChanged||changed);
             if (success) {
-                lastConfirmedTransportState = "pause".equalsIgnoreCase(action) ? "PAUSED" : "PLAYING";
+                String observedState = result.has("state") ? result.get("state").getAsString() : "";
+                lastConfirmedTransportState = "status".equalsIgnoreCase(action)
+                        ? observedState.toUpperCase(java.util.Locale.ROOT)
+                        : ("pause".equalsIgnoreCase(action) ? "PAUSED" : "PLAYING");
                 lastConfirmedTransportAt = System.currentTimeMillis();
                 cachedPlaybackState = lastConfirmedTransportState;
                 if ("PLAYING".equals(lastConfirmedTransportState)) lastPlaybackEvidenceAt = lastConfirmedTransportAt;
