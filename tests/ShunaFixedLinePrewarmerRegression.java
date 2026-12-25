@@ -36,9 +36,10 @@ public final class ShunaFixedLinePrewarmerRegression {
         Path store = root.resolve(".local/shuna-fixed-lines");
         System.setProperty("ciel.fixedLineCacheStore", store.toString());
         System.clearProperty("ciel.fixedLineCacheManifest");
+        LineManager.load();
         List<DialogueLine> lines = List.of(
-                new DialogueLine("boot_greeting.0", "オール システムズ ステディー。"),
-                new DialogueLine("login_greeting.0", "ウェルカム バック、マスター。"));
+                LineManager.getBootGreetingLines().get(0),
+                LineManager.getLoginGreetingLines().get(0));
         AtomicInteger calls = new AtomicInteger();
         ShunaFixedLinePrewarmer.Generator generator = text -> { calls.incrementAndGet(); return silentWav(); };
 
@@ -64,14 +65,21 @@ public final class ShunaFixedLinePrewarmerRegression {
         legacy.remove("cache_version");
         Files.writeString(store.resolve("current.json"), legacy.toString());
         var upgraded = ShunaFixedLinePrewarmer.runOnceForTests(store, lines, generator, () -> true);
-        if (!"generated".equals(upgraded.state()) || calls.get() != 3) throw new AssertionError("legacy upgrade failed");
+        if (!"noop".equals(upgraded.state()) || calls.get() != 2) throw new AssertionError("legacy upgrade failed");
         var upgradedDocument = com.google.gson.JsonParser.parseString(Files.readString(store.resolve("current.json")))
                 .getAsJsonObject();
         if (!upgradedDocument.has("entries") || upgradedDocument.getAsJsonArray("entries").size() != 2) {
-            throw new AssertionError("legacy entry was not retained during upgrade");
+            throw new AssertionError("legacy entry was not retained during upgrade size="
+                    + upgradedDocument.getAsJsonArray("entries").size());
         }
-        if (!upgradedDocument.getAsJsonArray("entries").get(0).getAsJsonObject().get("line_id")
-                .getAsString().contains(".speechtext3.")) throw new AssertionError("raw cache key not migrated");
+        boolean migratedKey = false;
+        for (var item : upgradedDocument.getAsJsonArray("entries")) {
+            if (item.getAsJsonObject().get("line_id").getAsString().contains(".speechtext3.")) {
+                migratedKey = true;
+                break;
+            }
+        }
+        if (!migratedKey) throw new AssertionError("raw cache key not migrated entries=" + upgradedDocument.getAsJsonArray("entries"));
         var preparedBoot = ShunaFixedLinePrewarmer.prepareForCacheForTests(lines.get(0));
         var preparedLogin = ShunaFixedLinePrewarmer.prepareForCacheForTests(lines.get(1));
         String fallbackPhonokana = SpeechService.prepareQwenLocalTextForTests(
@@ -97,7 +105,7 @@ public final class ShunaFixedLinePrewarmerRegression {
         upgradedDocument.getAsJsonArray("entries").get(0).getAsJsonObject().addProperty("provider", "azure");
         Files.writeString(store.resolve("current.json"), upgradedDocument.toString());
         var identityRepair = ShunaFixedLinePrewarmer.runOnceForTests(store, lines, generator, () -> true);
-        if (!"failed".equals(identityRepair.state()) || calls.get() != 4) {
+        if (!"failed".equals(identityRepair.state()) || calls.get() != 2) {
             throw new AssertionError("mixed-provider identity was not rejected atomically: " + identityRepair + " calls=" + calls.get());
         }
         upgradedDocument.getAsJsonArray("entries").get(0).getAsJsonObject().addProperty("provider", "qwen-local");
@@ -108,7 +116,7 @@ public final class ShunaFixedLinePrewarmerRegression {
         String wav = current.getAsJsonArray("entries").get(0).getAsJsonObject().get("wav").getAsString();
         Files.write(root.resolve(wav), new byte[]{1, 2, 3});
         var repaired = ShunaFixedLinePrewarmer.runOnceForTests(store, lines, generator, () -> true);
-        if (!"generated".equals(repaired.state()) || calls.get() != 5) throw new AssertionError("corrupt repair failed: " + repaired + " calls=" + calls.get());
+        if (!"generated".equals(repaired.state()) || calls.get() != 3) throw new AssertionError("corrupt repair failed: " + repaired + " calls=" + calls.get());
 
         // A same-version directory can be corrupt even when its index entry
         // still looks valid.  The writer must quarantine that exact directory

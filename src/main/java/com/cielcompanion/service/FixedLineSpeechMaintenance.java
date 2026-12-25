@@ -174,16 +174,7 @@ public final class FixedLineSpeechMaintenance {
     private static String configuredDirectory() { return Settings.getFixedLineCacheDirectory(); }
 
     private static List<DialogueLine> fixedLines() {
-        List<DialogueLine> lines = new ArrayList<>();
-        add(lines, LineManager.getBootGreetingLines());
-        add(lines, LineManager.getLoginGreetingLines());
-        add(lines, LineManager.getWarmLoginGreetingLines());
-        lines.add(new DialogueLine("warm_login_fallback", "Welcome back, Master."));
-        return lines;
-    }
-
-    private static void add(List<DialogueLine> target, List<DialogueLine> source) {
-        if (source != null) source.stream().filter(line -> line != null && line.key() != null).forEach(target::add);
+        return ShunaFixedLineCatalog.fixedLines();
     }
 
     private static byte[] generate(String text) {

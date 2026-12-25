@@ -4,6 +4,7 @@ import com.sun.net.httpserver.HttpServer;
 
 import java.net.InetSocketAddress;
 import java.net.URI;
+import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
@@ -13,6 +14,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 /** Focused policy/readiness checks for the opt-in local Qwen lifecycle. */
@@ -82,9 +84,18 @@ public final class KoboldLocalTtsManagerRegression {
         concurrentRefreshKeepsOwnedRunnerWarm();
         supervisorRecoversWithoutSpeech();
         concurrencyRegression();
+        prewarmYieldsToActiveCommentary();
         long prewarmBudget = KoboldLocalTtsService.backgroundReadTimeoutMillisForTests("ア".repeat(72));
         if (prewarmBudget < 120_000L || prewarmBudget > 180_000L) {
             throw new AssertionError("slow fixed-line prewarm budget is not bounded: " + prewarmBudget);
+        }
+        String localTts = Files.readString(Path.of("src/main/java/com/cielcompanion/service/KoboldLocalTtsService.java"));
+        String speechService = Files.readString(Path.of("src/main/java/com/cielcompanion/service/SpeechService.java"));
+        if (!localTts.contains("prewarm yielded reason=speech-active")
+                || !localTts.contains("renderer-cancellation-unconfirmed cooldown_s=30")
+                || !localTts.contains("Math.min(remainingNanos, TimeUnit.MILLISECONDS.toNanos(250))")
+                || !speechService.contains("public static boolean hasPendingSpeechWork()")) {
+            throw new AssertionError("prewarm does not yield promptly to active commentary");
         }
         System.out.println("Kobold local TTS manager regression passed");
     }
@@ -116,6 +127,91 @@ public final class KoboldLocalTtsManagerRegression {
             KoboldLocalTtsManager.clearHashReaderForTests();
             executor.shutdownNow();
             Files.deleteIfExists(file);
+        }
+    }
+
+    private static void prewarmYieldsToActiveCommentary() throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        CountDownLatch received = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicInteger requests = new AtomicInteger();
+        server.createContext("/v1/audio/speech", exchange -> {
+            requests.incrementAndGet();
+            received.countDown();
+            try { release.await(5, TimeUnit.SECONDS); } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+            try {
+                exchange.sendResponseHeaders(200, 64);
+                exchange.getResponseBody().write(new byte[64]);
+                exchange.getResponseBody().close();
+            } catch (Exception ignored) { }
+        });
+        server.start();
+        Path root = Files.createTempDirectory("ciel-qwen-yield-");
+        Path referenceDir = root.resolve("reference");
+        Files.createDirectories(referenceDir);
+        Files.write(referenceDir.resolve("fixture.wav"), new byte[]{0});
+        URI endpoint = URI.create("http://127.0.0.1:" + server.getAddress().getPort());
+        java.util.Map<String, Object> prior = new java.util.HashMap<>();
+        AtomicBoolean active = null;
+            AtomicBoolean launched = new AtomicBoolean();
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            for (String name : List.of("LOCAL_TTS_KOBOLD_ENABLED", "LOCAL_TTS_KOBOLD_ENDPOINT",
+                    "LOCAL_TTS_REFERENCE_FILE_NAME", "LOCAL_TTS_REFERENCE_DIRECTORY")) {
+                Field field = Settings.class.getDeclaredField(name);
+                field.setAccessible(true);
+                prior.put(name, field.get(null));
+                Object value = switch (name) {
+                    case "LOCAL_TTS_KOBOLD_ENABLED" -> true;
+                    case "LOCAL_TTS_KOBOLD_ENDPOINT" -> endpoint.toString();
+                    case "LOCAL_TTS_REFERENCE_FILE_NAME" -> "fixture.wav";
+                    default -> referenceDir.toString();
+                };
+                field.set(null, value);
+            }
+            Field activeField = SpeechService.class.getDeclaredField("isActivelySpeaking");
+            activeField.setAccessible(true);
+            active = (AtomicBoolean) activeField.get(null);
+            boolean wasActive = active.get();
+            active.set(false);
+            KoboldLocalTtsManager.Config config = new KoboldLocalTtsManager.Config(endpoint,
+                    Path.of("C:\\qwen\\koboldcpp.exe"), Path.of("C:\\qwen\\model.gguf"), root,
+                    (command, directory) -> { launched.set(true); return new FakeProcess(); },
+                    ignored -> launched.get(), () -> true);
+            KoboldLocalTtsManager.setTestConfigForTests(config);
+            long readyDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            boolean ready = false;
+            while (System.nanoTime() < readyDeadline) {
+                if (KoboldLocalTtsManager.requestReady()) { ready = true; break; }
+                Thread.sleep(10);
+            }
+            if (!ready) throw new AssertionError("prewarm fixture runner did not become ready");
+            Future<byte[]> generation = executor.submit(() -> KoboldLocalTtsService.generateWavForPrewarm("yield fixture"));
+            if (!received.await(2, TimeUnit.SECONDS)) throw new AssertionError("prewarm fixture request not received");
+            active.set(true);
+            if (generation.get(3, TimeUnit.SECONDS) != null) throw new AssertionError("active commentary did not yield");
+            if (requests.get() != 1) throw new AssertionError("unexpected duplicate renderer request: " + requests);
+            if (KoboldLocalTtsService.generateWavForPrewarm("yield fixture") != null || requests.get() != 1) {
+                throw new AssertionError("pending commentary admitted another prewarm request");
+            }
+            active.set(wasActive);
+        } finally {
+            release.countDown();
+            executor.shutdownNow();
+            KoboldLocalTtsManager.shutdown();
+            KoboldLocalTtsManager.clearTestConfigForTests();
+            if (active != null) active.set(false);
+            for (var entry : prior.entrySet()) {
+                Field field = Settings.class.getDeclaredField(entry.getKey());
+                field.setAccessible(true);
+                field.set(null, entry.getValue());
+            }
+            server.stop(0);
+            Files.walk(root).sorted(java.util.Comparator.reverseOrder()).forEach(path -> {
+                try { Files.deleteIfExists(path); } catch (Exception ignored) { }
+            });
         }
     }
 

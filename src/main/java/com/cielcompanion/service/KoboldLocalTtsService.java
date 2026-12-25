@@ -16,6 +16,7 @@ import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -24,6 +25,8 @@ import java.util.concurrent.Future;
 public final class KoboldLocalTtsService {
     private static final long MAX_WAV_BYTES = 16L * 1024L * 1024L;
     private static final AtomicBoolean PREWARM_IN_FLIGHT = new AtomicBoolean();
+    private static final AtomicLong PREWARM_RETRY_AFTER_NANOS = new AtomicLong();
+    private static final long YIELD_COOLDOWN_NANOS = TimeUnit.SECONDS.toNanos(30);
     private static final ExecutorService NETWORK = Executors.newCachedThreadPool(r -> {
         Thread thread = new Thread(r, "ciel-qwen-tts-request");
         thread.setDaemon(true);
@@ -71,11 +74,23 @@ public final class KoboldLocalTtsService {
 
     /** Background fixed-line renders get a generous bounded budget. */
     static byte[] generateWavForPrewarm(String text) {
+        if (SpeechService.hasPendingSpeechWork()) {
+            System.out.println("[Local Qwen TTS] prewarm yielded reason=speech-active");
+            return null;
+        }
+        if (System.nanoTime() < PREWARM_RETRY_AFTER_NANOS.get()) {
+            System.out.println("[Local Qwen TTS] prewarm yielded reason=renderer-cancellation-cooldown");
+            return null;
+        }
         if (!PREWARM_IN_FLIGHT.compareAndSet(false, true)) {
             System.out.println("[Local Qwen TTS] skipped reason=prewarm-already-in-flight");
             return null;
         }
         try {
+            if (SpeechService.hasPendingSpeechWork()) {
+                System.out.println("[Local Qwen TTS] prewarm yielded reason=speech-active");
+                return null;
+            }
             return generateWav(text, backgroundReadTimeoutMillis(text), true);
         } finally {
             PREWARM_IN_FLIGHT.set(false);
@@ -139,7 +154,28 @@ public final class KoboldLocalTtsService {
             try {
                 long remainingNanos = deadlineNanos - System.nanoTime();
                 if (remainingNanos <= 0) throw new TimeoutException("tts-total-deadline");
-                result = request.get(remainingNanos, TimeUnit.NANOSECONDS);
+                if (background) {
+                    while (true) {
+                        if (SpeechService.hasPendingSpeechWork()) {
+                            request.cancel(true);
+                            activeConnection.disconnect();
+                            PREWARM_RETRY_AFTER_NANOS.set(System.nanoTime() + YIELD_COOLDOWN_NANOS);
+                            System.out.println("[Local Qwen TTS] prewarm yielded reason=speech-active; renderer-cancellation-unconfirmed cooldown_s=30");
+                            return null;
+                        }
+                        remainingNanos = deadlineNanos - System.nanoTime();
+                        if (remainingNanos <= 0) throw new TimeoutException("tts-total-deadline");
+                        try {
+                            result = request.get(Math.min(remainingNanos, TimeUnit.MILLISECONDS.toNanos(250)),
+                                    TimeUnit.NANOSECONDS);
+                            break;
+                        } catch (TimeoutException stillRunning) {
+                            // Recheck speech ownership at a bounded cadence.
+                        }
+                    }
+                } else {
+                    result = request.get(remainingNanos, TimeUnit.NANOSECONDS);
+                }
             } catch (TimeoutException timeout) {
                 request.cancel(true);
                 activeConnection.disconnect();
