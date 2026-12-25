@@ -70,6 +70,8 @@ public class CielController {
     // guard every 15-second retry could enqueue the same offline message and
     // consume another cloud TTS request.
     private static final AtomicBoolean warmBootGreetingInFlight = new AtomicBoolean(false);
+    private static final PersonalCalendarService personalCalendar = new PersonalCalendarService();
+    private static final PersonalCalendarProductionDispatcher personalCalendarDispatcher = new PersonalCalendarProductionDispatcher(personalCalendar);
     private static final AtomicInteger warmBootGreetingAttempts = new AtomicInteger(0);
     private static final int MAX_WARM_BOOT_GREETING_ATTEMPTS = 2;
     private static volatile long lastAudioIdleDiagnostic;
@@ -244,11 +246,17 @@ public class CielController {
             // it at the next quiet, active tick, once per holiday/date.
             if (newPhase == 0 && oldPhase == 0 && !isMedia && !isGaming
                     && !metrics.isStreaming() && !metrics.isHardMuted()
-                    && !CielState.isManuallyMuted() && !SpeechService.isActivelySpeaking()) {
-                HolidayService.claimHolidayGreeting().ifPresent(greeting -> {
-                    System.out.println("Ciel Debug: Delivering pending holiday notice after a quiet activity window.");
-                    SpeechService.speakPreformatted(greeting, "holiday_notice", false, false);
-                });
+                    && !SpeechService.isActivelySpeaking()) {
+                boolean holidayQueued = HolidayService.prepareHolidayGreeting().map(greeting -> {
+                    System.out.println("Ciel Debug: Delivering pending holiday notice after a quiet activity window source="
+                            + (greeting.dynamic() ? "dynamic" : "saved-fallback") + ".");
+                    SpeechService.speakPreformattedWithResult(greeting.text(), greeting.speechKey(), false, false,
+                            delivered -> HolidayService.finishHolidayGreeting(greeting, delivered));
+                    return true;
+                }).orElse(false);
+                // Personal occasions share the existing quiet-window queue and
+                // never pre-empt a holiday or active media/gaming speech.
+                if (!holidayQueued) deliverPersonalOccasionIfDue();
             }
             handleSystemAlerts(metrics);
 
@@ -285,6 +293,13 @@ public class CielController {
             System.err.println("Ciel FATAL Error: checkAndSpeak thread caught an unhandled exception:");
             t.printStackTrace();
         }
+    }
+
+    private static void deliverPersonalOccasionIfDue() {
+        CompletableFuture.runAsync(() -> {
+            personalCalendarDispatcher.dispatch(PersonalCalendarService.nowInConfiguredZone().toLocalDate(), true,
+                    PersonalCalendarLocalSpeech::deliver);
+        });
     }
     
     // --- Emotion Polling Logic (Dynamic Frequency) ---
@@ -668,12 +683,9 @@ public class CielController {
             // not actively gaming, watching, speaking, or muted.
             if (CielState.isBootGreetingPlayed()) return;
             if (now < startTime + Settings.getUpdateStatusDelaySeconds() * 1000L) return;
-            boolean busy = memory.isInGamingSession()
-                    || metrics.isPlayingMedia() || metrics.isStreaming()
-                    || metrics.isInFullScreen() || CielState.isManuallyMuted()
-                    || SpeechService.isActivelySpeaking();
-            if (busy) {
-                System.out.println("Ciel Debug: Paired update completed silently because the user is busy.");
+            String busyReason = greetingBusyReason(metrics, memory);
+            if (busyReason != null) {
+                System.out.println("Ciel Debug: Paired update completed silently reason=" + busyReason + ".");
             } else {
                 System.out.println("Ciel Debug: Paired update completed; user is free for one brief status line.");
                 SpeechService.speakPreformatted("Update applied. I saved my work and resumed monitoring.",
@@ -763,29 +775,47 @@ public class CielController {
                     loggedWaitingFor2m = true;
                 }
                 if (now >= startTime + loginDelayMs) {
-                    boolean busy = memory.isInGamingSession()
-                            || metrics.isPlayingMedia() || metrics.isStreaming()
-                            || metrics.isInFullScreen() || CielState.isManuallyMuted()
-                            || SpeechService.isActivelySpeaking();
-                    if (busy) {
+                    String busyReason = greetingBusyReason(metrics, memory);
+                    if (busyReason != null) {
                         // The two-minute greeting is optional. Once a game or
                         // media session owns the foreground, do not interrupt
                         // it later just because Ciel finished booting.
-                        System.out.println("Ciel Debug: Skipping 2m login greeting because gaming/media is active.");
+                        System.out.println("Ciel Debug: Skipping 2m login greeting reason=" + busyReason + ".");
                         CielState.setLoginGreetingPlayed(true);
                         return;
                     }
                     System.out.println("Ciel Debug: 2m Login Greeting Timer HIT. Sending to SpeechService.");
                     speakRandomLine(LineManager.getLoginGreetingLines(), null, 1, false, false);
                     
-                    HolidayService.claimHolidayGreeting().ifPresent(greeting -> {
-                        SpeechService.speakPreformatted(greeting, null, false, false);
+                    HolidayService.prepareHolidayGreeting().ifPresent(greeting -> {
+                        System.out.println("Ciel Debug: Delivering holiday notice source="
+                                + (greeting.dynamic() ? "dynamic" : "saved-fallback") + ".");
+                        SpeechService.speakPreformattedWithResult(greeting.text(), greeting.speechKey(), false, false,
+                                delivered -> HolidayService.finishHolidayGreeting(greeting, delivered));
                     });
                     
                     CielState.setLoginGreetingPlayed(true);
                 }
             }
         }
+    }
+
+    private static String greetingBusyReason(SystemMetrics metrics, ShortTermMemory memory) {
+        return greetingBusyReasonForTests(memory.isInGamingSession(), metrics.isPlayingMedia(),
+                metrics.isStreaming(), metrics.isInFullScreen(), metrics.isHardMuted(),
+                SpeechService.isActivelySpeaking());
+    }
+
+    static String greetingBusyReasonForTests(boolean gaming, boolean media, boolean streaming,
+                                             boolean fullscreen, boolean hardMute, boolean speaking) {
+        if (gaming) return "gaming";
+        if (media) return "media";
+        if (streaming) return "streaming";
+        if (fullscreen) return "fullscreen";
+        if (hardMute) return "output-hard-muted";
+        if (speaking) return "speech-active";
+        // Microphone privacy mute is intentionally not an output gate.
+        return null;
     }
 
     private static void logStatus(SystemMetrics metrics) {

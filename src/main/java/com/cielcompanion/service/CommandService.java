@@ -85,6 +85,7 @@ public class CommandService {
     private final SpellCheckService spellCheckService; 
     
     private VoiceListener voiceListener;
+    private final PersonalCalendarVoiceAdapter personalCalendarVoiceAdapter = new PersonalCalendarVoiceAdapter();
 
     public CommandService(IntentService intentService, AppLauncherService appLauncherService, 
                           ConversationService conversationService, RoutineService routineService, 
@@ -190,6 +191,20 @@ public class CommandService {
         if (originalText == null || originalText.isBlank()) {
             if(onComplete != null) onComplete.run();
             return;
+        }
+        // Personal calendar is deliberately an explicit wake-word route. It
+        // never treats ordinary game/Discord speech as a CRUD request.
+        if (hasWakeWord) {
+            String calendarResponse = personalCalendarVoiceAdapter.handle(originalText, true);
+            if (calendarResponse != null) {
+                // Calendar responses can contain owner-supplied labels and
+                // dates. Keep them on the approved local renderer only; a
+                // missing local runner must defer rather than leak to a
+                // hosted fallback provider.
+                PersonalCalendarLocalSpeech.deliverCommand(calendarResponse, "personal_calendar");
+                if (onComplete != null) onComplete.run();
+                return;
+            }
         }
 
         Matcher codexRequest = Pattern.compile("(?i)^\\s*(?:ciel[, ]+)?(?:(?:can|could|would)\\s+you\\s+)?(?:ask|tell|have|use)\\s+codex(?:\\s+to)?\\s+(.+)$").matcher(originalText);
