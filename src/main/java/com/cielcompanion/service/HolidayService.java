@@ -87,7 +87,7 @@ public class HolidayService {
     /** Literal, date-independent holiday variants for the Shuna fixed cache. */
     static List<DialogueLine> fixedHolidayLines() {
         List<String> ordered = new ArrayList<>();
-        LocalDate today = LocalDate.now(ZoneId.of("America/New_York"));
+        LocalDate today = LocalDate.now(configuredZone());
         LocalDate tomorrow = today.plusDays(1);
         String todayHoliday = checkDate(today);
         String tomorrowHoliday = checkDate(tomorrow);
@@ -124,7 +124,7 @@ public class HolidayService {
 
     private static Optional<HolidayCandidate> currentCandidate() {
         if (!Settings.areHolidayNotificationsEnabled()) return Optional.empty();
-        LocalDate today = LocalDate.now(ZoneId.of("America/New_York"));
+        LocalDate today = LocalDate.now(configuredZone());
         LocalDate tomorrow = today.plusDays(1);
         String holiday = null;
         LocalDate noticeDate = null;
@@ -254,7 +254,7 @@ public class HolidayService {
         if (!Settings.areHolidayNotificationsEnabled() || !Settings.isHolidayIncludedInIdleReport()) {
             return Optional.empty();
         }
-        LocalDate today = LocalDate.now(ZoneId.of("America/New_York"));
+        LocalDate today = LocalDate.now(configuredZone());
         LocalDate tomorrow = today.plusDays(1);
         String todayH = checkDate(today);
         String tomH = checkDate(tomorrow);
@@ -267,6 +267,28 @@ public class HolidayService {
     private static String formatDate(LocalDate date) {
         return date.getMonth().getDisplayName(java.time.format.TextStyle.FULL, java.util.Locale.US)
                 + " " + date.getDayOfMonth();
+    }
+
+    /** Uses the user's configured location timezone and fails safely to the host timezone. */
+    private static ZoneId configuredZone() {
+        try {
+            return zoneFromConfigured(LocationService.getTimezone());
+        } catch (RuntimeException ignored) {
+            return ZoneId.systemDefault();
+        }
+    }
+
+    static ZoneId configuredZoneForTests(String configured) {
+        return zoneFromConfigured(configured);
+    }
+
+    private static ZoneId zoneFromConfigured(String configured) {
+        try {
+            if (configured != null && !configured.isBlank()) return ZoneId.of(configured.trim());
+        } catch (RuntimeException ignored) {
+            // A malformed or unavailable location must not prevent holiday checks.
+        }
+        return ZoneId.systemDefault();
     }
 
     /**
