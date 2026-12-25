@@ -112,6 +112,26 @@ public final class FixedLineSpeechCacheMultiEntryRegression {
             Future<?> unrelated = race.submit(() -> { try { FixedLineSpeechCacheStore.commitGeneratedEntry(store, concurrent, realAudio); } catch (IOException e) { throw new RuntimeException(e); } });
             migration.get(); unrelated.get(); race.shutdown(); race.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS);
             require(countEntries(store) == 5, "migration race lost unrelated entry");
+            boolean rollbackRejected = false;
+            try { FixedLineSpeechCacheStore.rollback(store, "."); } catch (IOException expected) { rollbackRejected = true; }
+            require(rollbackRejected, "dot rollback version accepted");
+            JsonObject collision = migrationEntries.get(0).deepCopy();
+            collision.addProperty("text", collision.get("text").getAsString() + " changed");
+            byte[] collisionIndex = Files.readAllBytes(FixedLineSpeechCacheStore.currentManifest(store));
+            boolean collisionRejected = false;
+            try { FixedLineSpeechCacheStore.replaceEntries(store, List.of(collision)); }
+            catch (IOException expected) { collisionRejected = true; }
+            require(collisionRejected && java.util.Arrays.equals(collisionIndex,
+                    Files.readAllBytes(FixedLineSpeechCacheStore.currentManifest(store))), "stale migration collision accepted");
+            Path outside = Files.createTempDirectory(root.getParent(), "ciel-outside-store-");
+            try {
+                Files.writeString(outside.resolve("sentinel.txt"), "sentinel", StandardCharsets.UTF_8);
+                boolean outsideRejected = false;
+                try { FixedLineSpeechCacheStore.ingest(source, outside.resolve("voice_cache/Shuna")); }
+                catch (IOException expected) { outsideRejected = true; }
+                require(outsideRejected && "sentinel".equals(Files.readString(outside.resolve("sentinel.txt"))),
+                        "outside store was touched");
+            } finally { deleteTree(outside); }
             require(FixedLineSpeechCacheStore.currentManifest(store).toFile().isFile(), "reopen index");
             System.out.println("PASS: real schema2 two-entry import, third-entry preservation, rejection atomicity, selector reuse, and concurrent prewarm fence");
         } finally {

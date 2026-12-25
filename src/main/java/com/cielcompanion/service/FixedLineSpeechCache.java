@@ -17,7 +17,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /** Optional, manifest-bound cache for known startup lines. */
-final class FixedLineSpeechCache {
+public final class FixedLineSpeechCache {
     enum Result { MISS, HIT, DUPLICATE }
 
     private static final long MAX_MANIFEST_BYTES = 128 * 1024L;

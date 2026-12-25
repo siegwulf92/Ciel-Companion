@@ -101,9 +101,10 @@ final class FixedLineSpeechCacheStore {
                 validateStored(root, store, entry);
                 JsonObject sameKey = find(replacement, string(entry, "line_id"));
                 if (sameKey != null) {
+                    if (!sameIdentity(sameKey, entry)) throw new IOException("stale migration collision");
                     replacement.set(replacement.indexOf(sameKey), entry.deepCopy());
                 } else {
-                    replacement.removeIf(existing -> sameContent(existing, entry));
+                    replacement.removeIf(existing -> sameMigrationSource(existing, entry));
                     replacement.add(entry.deepCopy());
                 }
             }
@@ -117,9 +118,15 @@ final class FixedLineSpeechCacheStore {
         withFence(store, () -> {
             Path root = ProjectPaths.root().toRealPath();
             Path base = store;
-            Path target = base.resolve("versions").resolve(version).normalize();
+            if (version == null || version.equals(".") || version.equals("..")
+                    || !version.matches("[A-Za-z0-9._-]{1,96}")) throw new IOException("unknown cache version");
+            Path versions = base.resolve("versions").toRealPath();
+            Path target = versions.resolve(version).normalize();
             Path manifest = target.resolve("manifest.json");
-            if (!target.startsWith(base) || !Files.isRegularFile(manifest)) throw new IOException("unknown cache version");
+            if (!target.getParent().equals(versions) || !target.toRealPath().getParent().equals(versions)
+                    || !Files.isRegularFile(manifest) || Files.size(manifest) > MAX_MANIFEST_BYTES) {
+                throw new IOException("unknown cache version");
+            }
             JsonObject selected = parse(manifest);
             validateStored(root, store, selected);
             List<JsonObject> entries = loadValidatedEntries(root, store);
@@ -174,7 +181,7 @@ final class FixedLineSpeechCacheStore {
                         continue;
                     }
                     if (Files.exists(value.target())) {
-                        if (!validVersion(value.target(), value.entry())) {
+                        if (!validVersion(storeRoot, value.target(), value.entry())) {
                             if (!repairMatchingCorrupt) throw new IOException("cache version conflict");
                             Path quarantine = value.target().resolveSibling(".corrupt-" + value.target().getFileName() + "-" + System.nanoTime());
                             moveAtomic(value.target(), quarantine);
@@ -291,6 +298,12 @@ final class FixedLineSpeechCacheStore {
             if (!string(left, key).equalsIgnoreCase(string(right, key))) return false;
         }
         return true;
+    }
+
+    private static boolean sameMigrationSource(JsonObject left, JsonObject right) {
+        return sameContent(left, right)
+                && string(left, "wav_sha256").equalsIgnoreCase(string(right, "wav_sha256"))
+                && string(left, "cache_version").equals(string(right, "cache_version"));
     }
 
     private static JsonObject find(List<JsonObject> entries, String key) {
@@ -410,7 +423,9 @@ final class FixedLineSpeechCacheStore {
     private static String safeVersion(JsonObject line, String digest) throws IOException {
         String explicit = line.has("cache_version") ? string(line, "cache_version").trim() : "";
         String value = explicit.isBlank() ? digest.toLowerCase() : explicit;
-        if (!value.matches("[A-Za-z0-9._-]{1,96}")) throw new IOException("invalid cache version");
+        if (!value.matches("[A-Za-z0-9._-]{1,96}") || value.equals(".") || value.equals("..")) {
+            throw new IOException("invalid cache version");
+        }
         return value;
     }
 
@@ -427,10 +442,10 @@ final class FixedLineSpeechCacheStore {
         return real.startsWith(root) ? real : null;
     }
 
-    private static boolean validVersion(Path version, JsonObject expected) throws IOException {
+    private static boolean validVersion(Path storeRoot, Path version, JsonObject expected) throws IOException {
+        Path expectedVersions = storeRoot.resolve("versions").toRealPath();
         Path real = version.toRealPath();
-        Path versions = real.getParent().toRealPath();
-        if (!real.startsWith(versions)) return false;
+        if (!real.getParent().equals(expectedVersions)) return false;
         Path audio = real.resolve("audio.wav");
         Path manifest = real.resolve("manifest.json");
         if (!Files.isRegularFile(audio) || !Files.isRegularFile(manifest)
