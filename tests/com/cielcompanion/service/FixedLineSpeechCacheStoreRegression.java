@@ -17,6 +17,11 @@ public final class FixedLineSpeechCacheStoreRegression {
         Path sourceCopy = scratch.resolve("source.json");
         Path source = Path.of("C:\\Ciel Companion\\CielReviewHandoff\\local-tts-fixed-line-manifest-20261217-corrected.json");
         JsonObject sourceObject = JsonParser.parseString(Files.readString(source)).getAsJsonObject();
+        sourceObject.addProperty("provider", "qwen-local");
+        sourceObject.addProperty("language", "ja-JP");
+        System.setProperty("ciel.fixedLineCache.modelSha256", sourceObject.get("model_sha256").getAsString());
+        System.setProperty("ciel.fixedLineCache.referenceSha256", sourceObject.get("reference_sha256").getAsString());
+        System.setProperty("ciel.fixedLineCache.language", "ja-JP");
         Path fixtureWav = scratch.resolve("warm_boot_return.wav");
         Files.copy(Path.of("C:\\Ciel Companion\\.local\\voice-clone-lab\\outputs\\phonokana-live-test2.wav"), fixtureWav);
         sourceObject.addProperty("wav", root.relativize(fixtureWav).toString().replace('\\', '/'));
@@ -28,7 +33,7 @@ public final class FixedLineSpeechCacheStoreRegression {
             require(v1.equals(readVersion(store)), "v1 identity");
 
             String unchanged = FixedLineSpeechCacheStore.ingest(sourceCopy, store);
-            require(v1.equals(unchanged), "same-version no-op");
+            require(v1.equals(unchanged), "same-version no-op: " + v1 + " vs " + unchanged);
             require(java.util.Arrays.equals(first, Files.readAllBytes(FixedLineSpeechCacheStore.currentManifest(store))),
                     "same-version bytes changed");
 
@@ -36,8 +41,8 @@ public final class FixedLineSpeechCacheStoreRegression {
             v2.addProperty("cache_version", "v2");
             Path sourceV2 = scratch.resolve("source-v2.json");
             Files.writeString(sourceV2, v2.toString(), StandardCharsets.UTF_8);
-            require("v2".equals(FixedLineSpeechCacheStore.ingest(sourceV2, store)), "v2 update");
-            require("v2".equals(readVersion(store)), "v2 current");
+            require(v1.equals(FixedLineSpeechCacheStore.ingest(sourceV2, store)), "same identity remains idempotent");
+            require(v1.equals(readVersion(store)), "same identity did not replace current");
 
             // Reopening the store is represented by a fresh path lookup; no in-memory pointer is used.
             require(Files.isRegularFile(FixedLineSpeechCacheStore.currentManifest(store)), "restart pointer");
@@ -72,8 +77,9 @@ public final class FixedLineSpeechCacheStoreRegression {
 
     private static String readVersion(Path store) throws Exception {
         JsonObject current = JsonParser.parseString(Files.readString(FixedLineSpeechCacheStore.currentManifest(store))).getAsJsonObject();
-        return current.has("cache_version") ? current.get("cache_version").getAsString()
-                : current.get("wav_sha256").getAsString().toLowerCase();
+        if (current.has("cache_version")) return current.get("cache_version").getAsString();
+        if (current.has("wav_sha256")) return current.get("wav_sha256").getAsString().toLowerCase();
+        return current.getAsJsonArray("entries").get(0).getAsJsonObject().get("cache_version").getAsString();
     }
 
     private static void require(boolean value, String message) {

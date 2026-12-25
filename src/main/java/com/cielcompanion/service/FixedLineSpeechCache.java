@@ -17,21 +17,36 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /** Optional, manifest-bound cache for known startup lines. */
-final class FixedLineSpeechCache {
+public final class FixedLineSpeechCache {
     enum Result { MISS, HIT, DUPLICATE }
 
     private static final long MAX_MANIFEST_BYTES = 128 * 1024L;
     private static final long MAX_WAV_BYTES = 16 * 1024 * 1024L;
     private static final Set<String> IN_FLIGHT = ConcurrentHashMap.newKeySet();
     private static final Set<String> FINISHED = ConcurrentHashMap.newKeySet();
+    private record VerifiedAudio(Path path, byte[] bytes) { }
 
     private FixedLineSpeechCache() {}
 
+    /** Owner-controlled import seam: only an already-staged manifest inside this project is accepted. */
+    public static boolean importOwnerApprovedManifest(Path stagedManifest) {
+        try {
+            Path root = ProjectPaths.root().toRealPath();
+            Path manifest = stagedManifest == null ? null : stagedManifest.toRealPath();
+            if (manifest == null || !manifest.startsWith(root) || !Files.isRegularFile(manifest)) return false;
+            Path store = root.resolve("voice_cache").resolve("Shuna");
+            FixedLineSpeechCacheStore.ingest(manifest, store);
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
     static Result tryPlay(String text, String key, String languageCode) {
         try {
-            Path wav = resolveVerifiedWav(text, key, languageCode);
-            if (wav == null) return Result.MISS;
-            byte[] bytes = Files.readAllBytes(wav);
+            VerifiedAudio verifiedAudio = resolveVerifiedAudio(text, key, languageCode);
+            if (verifiedAudio == null) return Result.MISS;
+            byte[] bytes = verifiedAudio.bytes();
             String wavHash = sha256(bytes);
             String identity = key + "\n" + wavHash.toLowerCase();
             if (FINISHED.contains(identity) || !IN_FLIGHT.add(identity)) return Result.DUPLICATE;
@@ -52,11 +67,14 @@ final class FixedLineSpeechCache {
 
     /** Test-only readback of the exact production manifest/path selector. */
     static Path resolveVerifiedWavForTests(String text, String key, String languageCode) {
-        try { return resolveVerifiedWav(text, key, languageCode); }
+        try {
+            VerifiedAudio verifiedAudio = resolveVerifiedAudio(text, key, languageCode);
+            return verifiedAudio == null ? null : verifiedAudio.path();
+        }
         catch (Exception ignored) { return null; }
     }
 
-    private static Path resolveVerifiedWav(String text, String key, String languageCode) throws Exception {
+    private static VerifiedAudio resolveVerifiedAudio(String text, String key, String languageCode) throws Exception {
         // An explicit manifest is authoritative. If it is stale, the store index
         // is intentionally not consulted implicitly; clear the property to use
         // the prewarmer's current.json index.
@@ -94,7 +112,7 @@ final class FixedLineSpeechCache {
         byte[] bytes = Files.readAllBytes(wav);
         if (!sha256(bytes).equalsIgnoreCase(line.get("wav_sha256").getAsString())) return null;
         if (!validFormat(bytes, line.get("format").getAsString())) return null;
-        return wav;
+        return new VerifiedAudio(wav, bytes);
     }
 
     static void resetForTests() {
@@ -114,11 +132,13 @@ final class FixedLineSpeechCache {
                 && line.has("line_id") && key.equals(line.get("line_id").getAsString())
                 && line.has("text") && text.equals(line.get("text").getAsString())
                 && line.has("text_mode") && "phonokana".equals(line.get("text_mode").getAsString())
-                && (!line.has("provider") || "qwen-local".equals(line.get("provider").getAsString()))
+                && line.has("provider") && "qwen-local".equals(line.get("provider").getAsString())
                 && line.has("reuse_before_inference") && line.get("reuse_before_inference").getAsBoolean()
                 && line.has("model_sha256") && expectedModel.equalsIgnoreCase(line.get("model_sha256").getAsString())
                 && line.has("reference_sha256") && expectedReference.equalsIgnoreCase(line.get("reference_sha256").getAsString())
-                && (!line.has("language") || languageCode == null || languageCode.equalsIgnoreCase(line.get("language").getAsString()));
+                && line.has("language") && languageCode != null
+                && languageCode.equalsIgnoreCase(line.get("language").getAsString())
+                && line.has("format") && "PCM16 mono 24000 Hz".equals(line.get("format").getAsString());
     }
 
     private static String configuredIdentity(String override, String profileValue) {

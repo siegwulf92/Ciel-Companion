@@ -194,7 +194,10 @@ public final class ShunaFixedLinePrewarmer {
             Files.createDirectories(storeRoot);
             List<JsonObject> entries = loadEntries(storeRoot);
             List<DialogueLine> preparedLines = prepareLines(lines);
-            if (migrateLegacy(entries, lines, storeRoot)) writeIndex(storeRoot, entries);
+            if (migrateLegacy(entries, lines, storeRoot)) {
+                writeIndex(storeRoot, entries);
+                entries = loadEntries(storeRoot);
+            }
             for (DialogueLine line : preparedLines) {
                 if (line == null || line.key() == null || line.text() == null || line.text().isBlank()) continue;
                 JsonObject existing = find(entries, line.key(), line.text());
@@ -203,11 +206,8 @@ public final class ShunaFixedLinePrewarmer {
                 byte[] audio = localText.isBlank() ? null : generator.generate(localText);
                 if (audio == null || !validWav(audio)) return new RunResult("generation-failed", line.key(), 0, entries.size());
                 JsonObject generated = metadata(line, audio);
-                writeVersion(storeRoot, generated, audio);
-                entries.removeIf(entry -> line.key().equals(string(entry, "line_id")));
-                entries.add(generated);
-                writeIndex(storeRoot, entries);
-                return new RunResult("generated", line.key(), 1, entries.size());
+                FixedLineSpeechCacheStore.commitGeneratedEntry(storeRoot, generated, audio);
+                return new RunResult("generated", line.key(), 1, loadEntries(storeRoot).size());
             }
             return new RunResult("noop", "", 0, entries.size());
         } catch (Exception failure) {
@@ -266,7 +266,11 @@ public final class ShunaFixedLinePrewarmer {
                 && VOICE_ID.equals(string(entry, "voice_id")) && TEXT_MODE.equals(string(entry, "text_mode"))
                 && (string(entry, "provider").isBlank() || PROVIDER.equals(string(entry, "provider")))
                 && expectedModel.equalsIgnoreCase(string(entry, "model_sha256"))
-                && expectedReference.equalsIgnoreCase(string(entry, "reference_sha256")))) return false;
+                && expectedReference.equalsIgnoreCase(string(entry, "reference_sha256"))
+                && PROVIDER.equals(string(entry, "provider"))
+                && configuredLanguage().equalsIgnoreCase(string(entry, "language"))
+                && FORMAT.equals(string(entry, "format"))
+                && entry.has("reuse_before_inference") && entry.get("reuse_before_inference").getAsBoolean())) return false;
         try {
             Path wav = containedPath(ProjectPaths.root(), Path.of(string(entry, "wav")));
             byte[] bytes = wav == null ? null : readBounded(wav, MAX_WAV_BYTES);
@@ -301,7 +305,10 @@ public final class ShunaFixedLinePrewarmer {
                 && line.key().equals(string(entry, "line_id")) && line.text().equals(string(entry, "text"))
                 && entry.has("wav_sha256") && string(entry, "wav_sha256").matches("(?i)[0-9a-f]{64}")
                 && expectedModel.equalsIgnoreCase(string(entry, "model_sha256"))
-                && expectedReference.equalsIgnoreCase(string(entry, "reference_sha256")))) return false;
+                && expectedReference.equalsIgnoreCase(string(entry, "reference_sha256"))
+                && configuredLanguage().equalsIgnoreCase(string(entry, "language"))
+                && FORMAT.equals(string(entry, "format"))
+                && entry.has("reuse_before_inference") && entry.get("reuse_before_inference").getAsBoolean())) return false;
         try {
             Path wav = containedPath(ProjectPaths.root(), Path.of(string(entry, "wav")));
             if (wav == null) return false;
@@ -422,27 +429,7 @@ public final class ShunaFixedLinePrewarmer {
     }
 
     private static void writeIndex(Path storeRoot, List<JsonObject> entries) throws IOException {
-        JsonObject document = new JsonObject();
-        document.addProperty("schema", 2);
-        JsonArray array = new JsonArray();
-        for (JsonObject entry : entries) {
-            JsonObject stored = entry.deepCopy();
-            String cacheVersion = string(entry, "cache_version");
-            String existingWav = string(entry, "wav");
-            if (!cacheVersion.isBlank()) {
-                Path version = storeRoot.resolve("versions").resolve(cacheVersion);
-                stored.addProperty("wav", ProjectPaths.root().toAbsolutePath().normalize()
-                        .relativize(version.resolve("audio.wav").toAbsolutePath().normalize()).toString().replace('\\', '/'));
-            } else if (!existingWav.isBlank()) {
-                // Preserve a valid legacy single-entry path during the first multi-entry rewrite.
-                stored.addProperty("wav", existingWav);
-            }
-            array.add(stored);
-        }
-        document.add("entries", array);
-        Path temp = storeRoot.resolve(".current-" + System.nanoTime() + ".tmp");
-        Files.writeString(temp, document.toString(), StandardCharsets.UTF_8);
-        moveAtomic(temp, storeRoot.resolve("current.json"));
+        FixedLineSpeechCacheStore.replaceEntries(storeRoot, entries);
     }
 
     private static boolean validWav(byte[] bytes) {
