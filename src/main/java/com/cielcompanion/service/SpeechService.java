@@ -121,6 +121,11 @@ public class SpeechService {
         return isActivelySpeaking.get();
     }
 
+    /** True while speech is active or already admitted ahead of the renderer. */
+    public static boolean hasPendingSpeechWork() {
+        return isActivelySpeaking.get() || speechQueueCount.get() > 0;
+    }
+
     private static final ThreadLocal<java.util.function.BooleanSupplier> gameLaunchWindow = new ThreadLocal<>();
 
     static boolean gameLaunchWindowOpen() {

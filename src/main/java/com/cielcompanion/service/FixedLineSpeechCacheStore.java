@@ -23,6 +23,7 @@ import java.util.List;
 /** Offline, owner-controlled store for verified fixed-line cache entries. */
 final class FixedLineSpeechCacheStore {
     private static final long MAX_MANIFEST_BYTES = 128 * 1024L;
+    private static final int MAX_VERSION_MANIFESTS = 1024;
     private static final long MAX_WAV_BYTES = 16 * 1024 * 1024L;
     private static final String EXPECTED_VOICE = "shuna-qwen-phonokana";
     private static final String EXPECTED_PROVIDER = "qwen-local";
@@ -35,6 +36,22 @@ final class FixedLineSpeechCacheStore {
     private FixedLineSpeechCacheStore() { }
 
     static Path currentManifest(Path storeRoot) { return storeRoot.resolve("current.json"); }
+
+    /** Reads the complete validated store, including entries whose bounded hot index is full. */
+    static List<JsonObject> readAllValidatedEntries(Path storeRoot) throws IOException {
+        Path root = ProjectPaths.root().toRealPath();
+        Path store = checkedStore(root, storeRoot);
+        return loadValidatedEntries(root, store);
+    }
+
+    /** Maintenance view: invalid versioned audio is treated as missing so the
+     * prewarmer can perform its bounded, same-key repair path. Invalid legacy
+     * or identity metadata still fails closed. */
+    static List<JsonObject> readEntriesForMaintenance(Path storeRoot) throws IOException {
+        Path root = ProjectPaths.root().toRealPath();
+        Path store = checkedStore(root, storeRoot);
+        return loadMaintenanceEntries(root, store);
+    }
 
     /** Ingests either one manifest or a schema-2 current.json atomically. */
     static String ingest(Path sourceManifest, Path storeRoot) throws IOException {
@@ -108,6 +125,14 @@ final class FixedLineSpeechCacheStore {
                     replacement.add(entry.deepCopy());
                 }
             }
+            // A legacy current.json entry can coexist with its already-versioned
+            // modern key during migration. Keep the migrated/versioned identity
+            // and discard only the exact unversioned duplicate.
+            replacement.removeIf(legacy -> string(legacy, "cache_version").isBlank()
+                    && !string(legacy, "line_id").contains(".speechtext3.")
+                    && replacement.stream().anyMatch(other -> other != legacy
+                    && sameContent(legacy, other)
+                    && string(legacy, "wav_sha256").equalsIgnoreCase(string(other, "wav_sha256"))));
             writeIndexLocked(store, replacement);
             return null;
         });
@@ -246,11 +271,82 @@ final class FixedLineSpeechCacheStore {
 
     private static List<JsonObject> loadValidatedEntries(Path root, Path storeRoot) throws IOException {
         Path current = currentManifest(storeRoot);
-        if (!Files.isRegularFile(current)) return new ArrayList<>();
-        if (Files.size(current) > MAX_MANIFEST_BYTES) throw new IOException("current manifest too large");
-        List<JsonObject> entries = members(parse(current));
-        for (JsonObject entry : entries) validateStored(root, storeRoot, entry);
+        List<JsonObject> entries = new ArrayList<>();
+        if (Files.isRegularFile(current)) {
+            if (Files.size(current) > MAX_MANIFEST_BYTES) throw new IOException("current manifest too large");
+            for (JsonObject entry : members(parse(current))) mergeValidated(root, storeRoot, entries, entry);
+        }
+        Path versions = storeRoot.resolve("versions").normalize();
+        if (Files.isDirectory(versions)) {
+            List<Path> manifests;
+            try (var stream = Files.list(versions)) {
+                manifests = stream.filter(Files::isDirectory)
+                        .filter(path -> !path.getFileName().toString().startsWith("."))
+                        .sorted()
+                        .limit(MAX_VERSION_MANIFESTS)
+                        .map(path -> path.resolve("manifest.json"))
+                        .filter(Files::isRegularFile)
+                        .toList();
+            }
+            if (manifests.size() >= MAX_VERSION_MANIFESTS) throw new IOException("too many cache versions");
+            for (Path manifest : manifests) {
+                if (Files.size(manifest) > MAX_MANIFEST_BYTES) throw new IOException("version manifest too large");
+                for (JsonObject entry : members(parse(manifest))) mergeValidated(root, storeRoot, entries, entry);
+            }
+        }
         return entries;
+    }
+
+    private static List<JsonObject> loadMaintenanceEntries(Path root, Path storeRoot) throws IOException {
+        List<JsonObject> entries = new ArrayList<>();
+        Path current = currentManifest(storeRoot);
+        if (Files.isRegularFile(current)) {
+            if (Files.size(current) > MAX_MANIFEST_BYTES) throw new IOException("current manifest too large");
+            for (JsonObject entry : members(parse(current))) {
+                try { mergeValidated(root, storeRoot, entries, entry); }
+                catch (IOException invalid) {
+                    if (!repairableVersionAudio(entry)) throw invalid;
+                }
+            }
+        }
+        Path versions = storeRoot.resolve("versions").normalize();
+        if (!Files.isDirectory(versions)) return entries;
+        List<Path> manifests;
+        try (var stream = Files.list(versions)) {
+            manifests = stream.filter(Files::isDirectory)
+                    .filter(path -> !path.getFileName().toString().startsWith("."))
+                    .sorted().limit(MAX_VERSION_MANIFESTS)
+                    .map(path -> path.resolve("manifest.json"))
+                    .filter(Files::isRegularFile).toList();
+        }
+        if (manifests.size() >= MAX_VERSION_MANIFESTS) throw new IOException("too many cache versions");
+        for (Path manifest : manifests) {
+            if (Files.size(manifest) > MAX_MANIFEST_BYTES) continue;
+            List<JsonObject> versionEntries;
+            try { versionEntries = members(parse(manifest)); }
+            catch (IOException malformed) { continue; }
+            for (JsonObject entry : versionEntries) {
+                try { mergeValidated(root, storeRoot, entries, entry); }
+                catch (IOException invalid) {
+                    if (!repairableVersionAudio(entry)) throw invalid;
+                }
+            }
+        }
+        return entries;
+    }
+
+    private static boolean repairableVersionAudio(JsonObject entry) {
+        try { validateMetadata(entry); }
+        catch (IOException badMetadata) { return false; }
+        return string(entry, "wav").replace('\\', '/').contains("/versions/");
+    }
+
+    private static void mergeValidated(Path root, Path storeRoot, List<JsonObject> entries, JsonObject entry)
+            throws IOException {
+        validateStored(root, storeRoot, entry);
+        JsonObject existing = find(entries, string(entry, "line_id"));
+        if (existing == null) entries.add(entry);
+        else if (!sameIdentity(existing, entry)) throw new IOException("conflicting duplicate cache key");
     }
 
     private static List<JsonObject> members(JsonObject document) throws IOException {
@@ -322,9 +418,25 @@ final class FixedLineSpeechCacheStore {
                 Path versionPath = storeRoot.resolve("versions").resolve(version).normalize();
                 stored.addProperty("wav", root.relativize(versionPath.resolve("audio.wav")).toString().replace('\\', '/'));
             }
+            JsonArray candidate = array.deepCopy();
+            candidate.add(stored);
+            JsonObject bounded = new JsonObject();
+            bounded.addProperty("schema", 2);
+            bounded.add("entries", candidate);
+            if (bounded.toString().getBytes(StandardCharsets.UTF_8).length > MAX_MANIFEST_BYTES) {
+                // Versioned entries remain recoverable from their per-entry manifests.
+                // Legacy entries without a version cannot be omitted safely.
+                if (string(entry, "cache_version").isBlank()) {
+                    throw new IOException("legacy cache index exceeds limit");
+                }
+                continue;
+            }
             array.add(stored);
         }
         document.add("entries", array);
+        if (document.toString().getBytes(StandardCharsets.UTF_8).length > MAX_MANIFEST_BYTES) {
+            throw new IOException("cache index exceeds limit");
+        }
         Path temp = storeRoot.resolve(".current-" + System.nanoTime() + ".tmp");
         Files.writeString(temp, document.toString(), StandardCharsets.UTF_8);
         moveAtomic(temp, currentManifest(storeRoot));

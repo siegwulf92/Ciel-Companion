@@ -166,18 +166,7 @@ public final class ShunaFixedLinePrewarmer {
     }
 
     private static List<DialogueLine> fixedLines() {
-        List<DialogueLine> lines = new ArrayList<>();
-        add(lines, "boot_greeting", LineManager.getBootGreetingLines());
-        add(lines, "login_greeting", LineManager.getLoginGreetingLines());
-        add(lines, "warm_login_greeting", LineManager.getWarmLoginGreetingLines());
-        lines.add(new DialogueLine("warm_login_fallback", "Welcome back, Master."));
-        return lines;
-    }
-
-    private static void add(List<DialogueLine> target, String prefix, List<DialogueLine> source) {
-        if (source == null) return;
-        source.stream().filter(line -> line != null && line.key() != null && line.key().startsWith(prefix + "."))
-                .forEach(target::add);
+        return ShunaFixedLineCatalog.fixedLines();
     }
 
     private static RunResult runOnce(Path storeRoot, List<DialogueLine> lines,
@@ -252,6 +241,10 @@ public final class ShunaFixedLinePrewarmer {
             migrated.addProperty("text", prepared.text());
             migrated.addProperty("language", configuredLanguage());
             migrated.addProperty("provider", PROVIDER);
+            // A complete version-manifest scan may already expose the modern
+            // key even when current.json still contains the legacy key. Keep
+            // one canonical migrated entry rather than retaining a duplicate.
+            entries.removeIf(value -> prepared.key().equals(string(value, "line_id")));
             entries.remove(old);
             entries.add(migrated);
             changed = true;
@@ -280,16 +273,7 @@ public final class ShunaFixedLinePrewarmer {
     }
 
     private static List<JsonObject> loadEntries(Path storeRoot) throws IOException {
-        Path current = storeRoot.resolve("current.json");
-        if (!Files.isRegularFile(current)) return new ArrayList<>();
-        JsonObject document = JsonParser.parseString(Files.readString(current)).getAsJsonObject();
-        List<JsonObject> result = new ArrayList<>();
-        if (document.has("entries") && document.get("entries").isJsonArray()) {
-            for (var item : document.getAsJsonArray("entries")) if (item.isJsonObject()) result.add(item.getAsJsonObject());
-        } else if (document.has("line_id")) {
-            result.add(document);
-        }
-        return result;
+        return FixedLineSpeechCacheStore.readEntriesForMaintenance(storeRoot);
     }
 
     private static JsonObject find(List<JsonObject> entries, String key, String text) {
