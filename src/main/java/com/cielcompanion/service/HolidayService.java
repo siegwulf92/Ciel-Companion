@@ -5,45 +5,246 @@ import java.time.LocalDate;
 import java.time.Month;
 import java.time.ZoneId;
 import java.time.temporal.TemporalAdjusters;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
+
+import com.cielcompanion.util.ProjectPaths;
+import com.cielcompanion.service.LineManager.DialogueLine;
 
 public class HolidayService {
 
     private static final Object GREETING_LOCK = new Object();
-    private static String claimedGreetingKey = "";
+    private static final List<String> FIXED_HOLIDAYS = List.of(
+            "New Year's Day", "Valentine's Day", "Mario Day", "Pi Day", "St. Patrick's Day",
+            "Star Wars Day", "Independence Day", "Halloween", "N7 Day", "Christmas Eve",
+            "Christmas", "New Year's Eve", "Martin Luther King Jr. Day", "Presidents' Day",
+            "Memorial Day", "Mother's Day", "Father's Day", "Juneteenth", "Labor Day",
+            "Columbus Day", "Veterans Day", "Thanksgiving");
+    private static final List<String> POST_EVENT_HOLIDAYS = List.of(
+            "Thanksgiving", "Christmas", "New Year's Eve", "Valentine's Day", "Mother's Day", "Father's Day");
+    private static String deliveredGreetingKey = "";
+    private static String inFlightGreetingKey = "";
+    private static boolean stateLoaded;
+
+    public record HolidayGreeting(String key, String speechKey, String text, boolean dynamic) { }
 
     /**
      * Checks for holidays today or tomorrow and returns a conversational warning for Ciel to speak.
      */
     public static Optional<String> getHolidayGreeting() {
-        if (!Settings.areHolidayNotificationsEnabled()) return Optional.empty();
-        LocalDate today = LocalDate.now(ZoneId.of("America/New_York"));
-        LocalDate tomorrow = today.plusDays(1);
+        return currentCandidate().map(HolidayCandidate::text);
+    }
 
-        LocalDate noticeDate = null;
+    /**
+     * Reserves a notice only while its speech request is in flight. Delivery
+     * must call {@link #finishHolidayGreeting(HolidayGreeting, boolean)};
+     * failed or deferred speech therefore remains eligible for a later quiet
+     * tick, while a confirmed delivery survives restart.
+     */
+    public static Optional<HolidayGreeting> prepareHolidayGreeting() {
+        return reserveCandidate(currentCandidate());
+    }
+
+    static Optional<HolidayGreeting> prepareCandidateForTests(String key, String text) {
+        return reserveCandidate(Optional.of(new HolidayCandidate(key, "holiday_notice.test", text, true)));
+    }
+
+    private static Optional<HolidayGreeting> reserveCandidate(Optional<HolidayCandidate> candidate) {
+        if (candidate.isEmpty()) return Optional.empty();
+        synchronized (GREETING_LOCK) {
+            loadStateLocked();
+            String key = candidate.get().key();
+            if (key.equals(deliveredGreetingKey) || key.equals(inFlightGreetingKey)) return Optional.empty();
+            inFlightGreetingKey = key;
+            return Optional.of(new HolidayGreeting(key, candidate.get().speechKey(), candidate.get().text(), candidate.get().dynamic()));
+        }
+    }
+
+    public static void finishHolidayGreeting(HolidayGreeting greeting, boolean delivered) {
+        if (greeting == null) return;
+        synchronized (GREETING_LOCK) {
+            loadStateLocked();
+            if (!greeting.key().equals(inFlightGreetingKey)) return;
+            inFlightGreetingKey = "";
+            if (delivered) {
+                deliveredGreetingKey = greeting.key();
+                persistStateLocked();
+            }
+        }
+    }
+
+    /** Compatibility wrapper for callers that have not adopted the result callback. */
+    public static Optional<String> claimHolidayGreeting() {
+        return prepareHolidayGreeting().map(HolidayGreeting::text);
+    }
+
+    /** Literal, date-independent holiday variants for the Shuna fixed cache. */
+    static List<DialogueLine> fixedHolidayLines() {
+        List<String> ordered = new ArrayList<>();
+        LocalDate today = LocalDate.now(configuredZone());
+        LocalDate tomorrow = today.plusDays(1);
+        String todayHoliday = checkDate(today);
+        String tomorrowHoliday = checkDate(tomorrow);
+        if (todayHoliday != null && FIXED_HOLIDAYS.contains(todayHoliday)) ordered.add(todayHoliday);
+        if (tomorrowHoliday != null && FIXED_HOLIDAYS.contains(tomorrowHoliday)
+                && !ordered.contains(tomorrowHoliday)) ordered.add(tomorrowHoliday);
+        FIXED_HOLIDAYS.stream().filter(name -> !ordered.contains(name)).forEach(ordered::add);
+        List<DialogueLine> result = new ArrayList<>();
+        for (String holiday : ordered) {
+            String prefix = "holiday_notice." + holidaySlug(holiday);
+            result.add(new DialogueLine(prefix + ".today", "[Observing] " + holidayMessage(holiday, true)));
+            result.add(new DialogueLine(prefix + ".tomorrow", "[Observing] " + holidayMessage(holiday, false)));
+        }
+        return List.copyOf(result);
+    }
+
+    static List<DialogueLine> fixedHolidayLinesForTests() { return fixedHolidayLines(); }
+
+    static String dynamicHolidayForTests(String holiday, String relation, LocalDate date) {
+        return dynamicHolidayMessage(holiday, relation, date);
+    }
+
+    static boolean validDynamicForTests(String text) { return validDynamicMessage(text); }
+
+    static void resetDeliveryStateForTests() {
+        synchronized (GREETING_LOCK) {
+            deliveredGreetingKey = "";
+            inFlightGreetingKey = "";
+            stateLoaded = false;
+        }
+    }
+
+    private record HolidayCandidate(String key, String speechKey, String text, boolean dynamic) { }
+
+    private static Optional<HolidayCandidate> currentCandidate() {
+        if (!Settings.areHolidayNotificationsEnabled()) return Optional.empty();
+        LocalDate today = LocalDate.now(configuredZone());
+        LocalDate tomorrow = today.plusDays(1);
         String holiday = null;
-        boolean todayNotice = false;
+        LocalDate noticeDate = null;
+        String relation = null;
         if (Settings.isHolidayNotifyTodayEnabled()) {
             holiday = checkDate(today);
-            if (holiday != null) { noticeDate = today; todayNotice = true; }
+            if (holiday != null) { noticeDate = today; relation = "today"; }
         }
         if (holiday == null && Settings.isHolidayNotifyTomorrowEnabled()) {
             holiday = checkDate(tomorrow);
-            if (holiday != null) noticeDate = tomorrow;
+            if (holiday != null) { noticeDate = tomorrow; relation = "tomorrow"; }
+        }
+        if (holiday == null) {
+            String yesterdayHoliday = checkDate(today.minusDays(1));
+            if (POST_EVENT_HOLIDAYS.contains(yesterdayHoliday)) {
+                holiday = yesterdayHoliday;
+                noticeDate = today.minusDays(1);
+                relation = "after";
+            }
         }
         if (holiday == null || noticeDate == null) return Optional.empty();
-
-        String claimKey = noticeDate + ":" + holiday;
-        synchronized (GREETING_LOCK) {
-            if (claimKey.equals(claimedGreetingKey)) return Optional.empty();
-            claimedGreetingKey = claimKey;
-        }
-        return Optional.of("[Observing] " + holidayMessage(holiday, todayNotice));
+        String key = noticeDate + ":" + holiday + ":" + relation;
+        String speechKey = "holiday_notice." + holidaySlug(holiday) + "." + relation;
+        String dynamic = dynamicHolidayMessage(holiday, relation, today);
+        boolean useDynamic = validDynamicMessage(dynamic);
+        String body = useDynamic ? dynamic : fallbackHolidayMessage(holiday, relation);
+        return Optional.of(new HolidayCandidate(key, speechKey, "[Observing] " + body, useDynamic));
     }
 
-    /** One-shot alias used by newer callers during a safe speech window. */
-    public static Optional<String> claimHolidayGreeting() {
-        return getHolidayGreeting();
+    private static void loadStateLocked() {
+        if (stateLoaded) return;
+        stateLoaded = true;
+        try {
+            Path state = deliveryState();
+            if (!Files.isRegularFile(state)) return;
+            for (String line : Files.readAllLines(state, StandardCharsets.UTF_8)) {
+                if (line.startsWith("deliveredKey=")) deliveredGreetingKey = line.substring("deliveredKey=".length()).trim();
+            }
+        } catch (Exception ignored) { deliveredGreetingKey = ""; }
+    }
+
+    private static void persistStateLocked() {
+        try {
+            Path state = deliveryState();
+            Files.createDirectories(state.getParent());
+            Path temp = Files.createTempFile(state.getParent(), ".holiday-greeting-", ".tmp");
+            Files.writeString(temp, "deliveredKey=" + deliveredGreetingKey + System.lineSeparator(),
+                    StandardCharsets.UTF_8, StandardOpenOption.TRUNCATE_EXISTING);
+            try { Files.move(temp, state, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING); }
+            catch (java.nio.file.AtomicMoveNotSupportedException e) { Files.move(temp, state, StandardCopyOption.REPLACE_EXISTING); }
+        } catch (Exception ignored) { /* speech success remains true in memory; retry is safe after restart */ }
+    }
+
+    private static Path deliveryState() {
+        String override = System.getProperty("ciel.holiday.deliveryStatePath", "").trim();
+        return override.isBlank() ? ProjectPaths.ciel().resolve("runtime").resolve("holiday-greeting.properties")
+                : Path.of(override).toAbsolutePath().normalize();
+    }
+
+    private static String holidaySlug(String holiday) {
+        return holiday == null ? "unknown" : holiday.toLowerCase(java.util.Locale.ROOT)
+                .replaceAll("[^a-z0-9]+", "_").replaceAll("^_+|_+$", "");
+    }
+
+    private static boolean validDynamicMessage(String text) {
+        return text != null && text.length() >= 20 && text.length() <= 260
+                && !text.contains("{") && !text.contains("}") && !text.contains("<")
+                && !text.contains("http") && !text.isBlank();
+    }
+
+    private static String fallbackHolidayMessage(String holiday, String relation) {
+        if ("today".equals(relation)) return holidayMessage(holiday, true);
+        if ("tomorrow".equals(relation)) return holidayMessage(holiday, false);
+        return holidayMessageAfter(holiday);
+    }
+
+    /** Bounded local variation: no provider call, personal-data lookup, or fabricated event. */
+    private static String dynamicHolidayMessage(String holiday, String relation, LocalDate today) {
+        int variant = Math.floorMod(today.toEpochDay(), 3);
+        if ("after".equals(relation)) return switch (holiday) {
+            case "Christmas" -> "I hope Christmas treated you kindly yesterday, Master. We can carry one warm moment forward.";
+            case "Thanksgiving" -> "I hope Thanksgiving left you with something good to remember, Master. A little rest still sounds wise.";
+            case "New Year's Eve" -> "I hope the new year began gently, Master. We can keep one promising intention and discard the theatrics.";
+            case "Valentine's Day" -> "I hope Valentine's Day was kind to you, Master. A good meal remains a perfectly respectable celebration.";
+            case "Mother's Day", "Father's Day" -> "I hope the day treated you kindly, Master. A thoughtful message can matter well after the date.";
+            default -> null;
+        };
+        if ("Christmas".equals(holiday)) return "today".equals(relation)
+                ? List.of("Christmas is here, Master. I hope the day gives you one warm moment worth keeping.",
+                          "Christmas has arrived, Master. I shall keep the mood gentle and a little bright for you.",
+                          "Christmas is here, Master. Even a quiet, comfortable moment counts as a proper celebration.").get(variant)
+                : List.of("Christmas is tomorrow, Master. We can leave room for something warm, calm, and pleasantly unhurried.",
+                          "Christmas is tomorrow, Master. I recommend one small cozy plan and no unnecessary theatrics.",
+                          "Christmas is tomorrow, Master. A little warmth and good company should be enough ambition.").get(variant);
+        if ("Thanksgiving".equals(holiday)) return "today".equals(relation)
+                ? "Thanksgiving is here, Master. I hope the day makes room for good food, gratitude, and a little rest."
+                : "Thanksgiving is tomorrow, Master. We can keep the plan simple, warm, and kind to your schedule.";
+        if ("Valentine's Day".equals(holiday)) return "today".equals(relation)
+                ? "Valentine's Day is here, Master. A favorite meal and a little indulgence are entirely sufficient."
+                : "Valentine's Day is tomorrow, Master. We can reserve room for a good meal without assuming anything grand.";
+        if ("New Year's Eve".equals(holiday)) return "today".equals(relation)
+                ? "New Year's Eve is here, Master. One meaningful intention is more useful than a dramatic list of promises."
+                : "New Year's Eve is tomorrow, Master. We can choose one promising thing to carry forward and leave the rest quiet.";
+        if ("New Year's Day".equals(holiday)) return "today".equals(relation)
+                ? "New Year's Day is here, Master. A calm start and one promising intention seem sufficient."
+                : "New Year's Day is tomorrow, Master. We can begin gently and let the year earn its grander plans.";
+        return "today".equals(relation)
+                ? "It is " + holiday + " today, Master. I hope the occasion leaves room for one thoughtful moment and a little rest."
+                : holiday + " is tomorrow, Master. We can mark it lightly, with no invented plans or expectations.";
+    }
+
+    private static String holidayMessageAfter(String holiday) {
+        return switch (holiday) {
+            case "Christmas" -> "I hope Christmas treated you kindly yesterday, Master. Shall we carry one warm moment forward?";
+            case "Thanksgiving" -> "I hope Thanksgiving left you with something good to remember, Master. A little rest still sounds wise.";
+            case "New Year's Eve" -> "I hope the new year began gently, Master. One promising intention is plenty for now.";
+            case "Valentine's Day" -> "I hope Valentine's Day was kind to you, Master. A good meal remains a respectable celebration.";
+            case "Mother's Day", "Father's Day" -> "I hope the day treated you kindly, Master. A thoughtful message can matter after the date.";
+            default -> "I hope " + holiday + " treated you kindly, Master.";
+        };
     }
 
     /**
@@ -53,7 +254,7 @@ public class HolidayService {
         if (!Settings.areHolidayNotificationsEnabled() || !Settings.isHolidayIncludedInIdleReport()) {
             return Optional.empty();
         }
-        LocalDate today = LocalDate.now(ZoneId.of("America/New_York"));
+        LocalDate today = LocalDate.now(configuredZone());
         LocalDate tomorrow = today.plusDays(1);
         String todayH = checkDate(today);
         String tomH = checkDate(tomorrow);
@@ -66,6 +267,28 @@ public class HolidayService {
     private static String formatDate(LocalDate date) {
         return date.getMonth().getDisplayName(java.time.format.TextStyle.FULL, java.util.Locale.US)
                 + " " + date.getDayOfMonth();
+    }
+
+    /** Uses the user's configured location timezone and fails safely to the host timezone. */
+    private static ZoneId configuredZone() {
+        try {
+            return zoneFromConfigured(LocationService.getTimezone());
+        } catch (RuntimeException ignored) {
+            return ZoneId.systemDefault();
+        }
+    }
+
+    static ZoneId configuredZoneForTests(String configured) {
+        return zoneFromConfigured(configured);
+    }
+
+    private static ZoneId zoneFromConfigured(String configured) {
+        try {
+            if (configured != null && !configured.isBlank()) return ZoneId.of(configured.trim());
+        } catch (RuntimeException ignored) {
+            // A malformed or unavailable location must not prevent holiday checks.
+        }
+        return ZoneId.systemDefault();
     }
 
     /**

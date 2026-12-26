@@ -1,6 +1,7 @@
 package com.cielcompanion.ui;
 
 import com.cielcompanion.service.Settings;
+import com.cielcompanion.service.PersonalCalendarService;
 
 import javax.swing.BorderFactory;
 import javax.swing.JButton;
@@ -40,7 +41,7 @@ public final class CielControlCenter {
         }
         frame = new JFrame("Ciel Control Center");
         frame.setDefaultCloseOperation(JFrame.HIDE_ON_CLOSE);
-        frame.setSize(560, 360);
+        frame.setSize(620, 520);
         frame.setLocationByPlatform(true);
 
         JComboBox<String> provider = new JComboBox<>(new String[]{"local", "breeze", "azure"});
@@ -62,6 +63,35 @@ public final class CielControlCenter {
         addRow(voice, c, 3, "Local rate (-10..10)", localRate);
         addRow(voice, c, 4, "Breeze voice id", breezeVoice);
         c.gridx = 1; c.gridy = 5; c.gridwidth = 2; voice.add(prefetch, c);
+
+        PersonalCalendarService calendar = new PersonalCalendarService();
+        PersonalCalendarPanelModel calendarModel = new PersonalCalendarPanelModel(calendar);
+        JTextField occasionName = new JTextField(16);
+        JComboBox<String> occasionKind = new JComboBox<>(new String[]{"birthday", "anniversary", "occasion"});
+        JSpinner occasionMonth = new JSpinner(new SpinnerNumberModel(1, 1, 12, 1));
+        JSpinner occasionDay = new JSpinner(new SpinnerNumberModel(1, 1, 31, 1));
+        JPanel personal = new JPanel(new GridBagLayout());
+        personal.setBorder(BorderFactory.createTitledBorder("Personal calendar (local only)"));
+        addRow(personal, c, 0, "Name", occasionName);
+        addRow(personal, c, 1, "Kind", occasionKind);
+        addRow(personal, c, 2, "Month / day", occasionMonth);
+        c.gridx = 1; c.gridy = 3; c.gridwidth = 2; personal.add(occasionDay, c);
+        JButton saveOccasion = new JButton("Save / edit");
+        JButton deleteOccasion = new JButton("Remove");
+        JButton listOccasions = new JButton("List");
+        JPanel occasionButtons = new JPanel(new FlowLayout(FlowLayout.LEFT));
+        occasionButtons.add(saveOccasion); occasionButtons.add(deleteOccasion); occasionButtons.add(listOccasions);
+        c.gridx = 1; c.gridy = 4; c.gridwidth = 2; personal.add(occasionButtons, c);
+        saveOccasion.addActionListener(event -> {
+            PersonalCalendarService.Result result = calendarModel.save(frame, occasionName.getText(), String.valueOf(occasionKind.getSelectedItem()), (Integer) occasionMonth.getValue(), (Integer) occasionDay.getValue());
+            if (result.ok()) JOptionPane.showMessageDialog(frame, "Saved locally.", "Ciel", JOptionPane.INFORMATION_MESSAGE);
+            else if (!result.confirmationRequired()) JOptionPane.showMessageDialog(frame, "Not saved: " + result.reason(), "Ciel", JOptionPane.WARNING_MESSAGE);
+        });
+        deleteOccasion.addActionListener(event -> {
+            PersonalCalendarService.Result result = calendarModel.remove(frame, occasionName.getText(), String.valueOf(occasionKind.getSelectedItem()));
+            if (result.ok()) JOptionPane.showMessageDialog(frame, "Removed locally.", "Ciel", JOptionPane.INFORMATION_MESSAGE);
+        });
+        listOccasions.addActionListener(event -> JOptionPane.showMessageDialog(frame, calendarModel.summary(), "Ciel", JOptionPane.INFORMATION_MESSAGE));
 
         JLabel hint = new JLabel("Ciel keeps secrets and API keys outside this profile.");
         JPanel bottom = new JPanel(new FlowLayout(FlowLayout.RIGHT));
@@ -93,7 +123,10 @@ public final class CielControlCenter {
             try { Files.createDirectories(profilePath().getParent()); Desktop.getDesktop().open(profilePath().getParent().toFile()); }
             catch (IOException ex) { JOptionPane.showMessageDialog(frame, "Profile folder is unavailable.", "Ciel", JOptionPane.ERROR_MESSAGE); }
         });
-        frame.add(voice, BorderLayout.CENTER);
+        JPanel center = new JPanel(new BorderLayout());
+        center.add(voice, BorderLayout.NORTH);
+        center.add(personal, BorderLayout.CENTER);
+        frame.add(center, BorderLayout.CENTER);
         frame.add(bottom, BorderLayout.SOUTH);
         frame.setVisible(true);
     }

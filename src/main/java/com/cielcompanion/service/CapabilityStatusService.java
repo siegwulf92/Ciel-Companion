@@ -79,6 +79,8 @@ public final class CapabilityStatusService {
             put(caps, "lm_studio", tcpStatus(1234), "local LM Studio endpoint");
             put(caps, "paired_updater", updaterStatus(), "signed paired-release updater");
             root.add("initiative_summary", summarizeLedger());
+            root.add("initiative_cadence", InitiativeCadenceRegistry.report(
+                    InitiativeLedgerService.snapshot(), LocationService.getTimezone(), Instant.now()));
             String json = new GsonBuilder().setPrettyPrinting().create().toJson(root);
             last = root;
             Path parent = STATUS.getParent(); Files.createDirectories(parent);

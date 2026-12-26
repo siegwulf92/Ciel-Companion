@@ -37,6 +37,7 @@ public class IntentService {
         mishearingCorrections.put("it's a trap", List.of("what is a trap"));
 
         intentPatterns.put(Intent.TOGGLE_LISTENING, Pattern.compile("(?i)toggle listening"));
+        intentPatterns.put(Intent.PERSONAL_CALENDAR, Pattern.compile("(?i)\\b(add|edit|change|delete|remove|list|show)\\s+(?:a\\s+)?(?:birthday|anniversary|occasion|birthdays|personal calendar|occasions)\\b"));
         intentPatterns.put(Intent.SET_MODE_ATTENTIVE, Pattern.compile("(?i)(enter|start|begin) (recording|attentive) mode"));
         intentPatterns.put(Intent.SET_MODE_DND, Pattern.compile("(?i)(enter|start|begin) d and d mode"));
         intentPatterns.put(Intent.SET_MODE_INTEGRATED, Pattern.compile("(?i)(return to|enter|resume) (integrated|standard|normal) mode"));

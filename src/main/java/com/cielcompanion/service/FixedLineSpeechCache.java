@@ -31,7 +31,7 @@ public final class FixedLineSpeechCache {
     private static final Set<String> FINISHED = ConcurrentHashMap.newKeySet();
     private record VerifiedAudio(Path path, byte[] bytes, String text) { }
     private static final Pattern FIXED_VARIANT_KEY = Pattern.compile(
-            "^(boot_greeting|login_greeting|warm_login_greeting)\\.(\\d+)\\.speechtext3\\.[0-9a-f]{16}$");
+            "^(boot_greeting|login_greeting|warm_login_greeting|personal_birthday|personal_anniversary|personal_occasion)\\.(\\d+)\\.speechtext3\\.[0-9a-f]{16}$");
 
     private FixedLineSpeechCache() {}
 
@@ -192,6 +192,7 @@ public final class FixedLineSpeechCache {
             case "boot_greeting" -> nonNullLines(LineManager.getBootGreetingLines());
             case "login_greeting" -> nonNullLines(LineManager.getLoginGreetingLines());
             case "warm_login_greeting" -> nonNullLines(LineManager.getWarmLoginGreetingLines());
+            case "personal_birthday", "personal_anniversary", "personal_occasion" -> ShunaFixedLineCatalog.personalLines();
             default -> List.of();
         };
     }

@@ -53,6 +53,13 @@ final class ShunaFixedLineCatalog {
             }
         }
         add(ordered, "warm_login_fallback", "Welcome back, Master.");
+        for (DialogueLine personalLine : personalLines()) addIfLiteral(ordered, used, personalLine.key(), personalLine.text());
+        // Holiday notices are literal, reusable lines. Put the current and
+        // next-date variants first (HolidayService orders them that way), then
+        // retain every other fixed holiday variant for later maintenance.
+        for (DialogueLine holidayLine : HolidayService.fixedHolidayLines()) {
+            addIfLiteral(ordered, used, holidayLine.key(), holidayLine.text());
+        }
         for (String prefix : PRIORITY) {
             if (STARTUP_GROUPS.contains(prefix)) continue;
             List<String> keys = lines.stringPropertyNames().stream()
@@ -115,4 +122,26 @@ final class ShunaFixedLineCatalog {
     }
 
     static List<DialogueLine> linesForTests() { return new ArrayList<>(fixedLines()); }
+
+    static List<DialogueLine> personalLines() {
+        return List.of(
+                new DialogueLine("personal_birthday.0", "パーソナル バースデー オケージョン イズ カミング アップ。"),
+                new DialogueLine("personal_birthday.1", "トゥデイ イズ ア パーソナル バースデー オケージョン。"),
+                new DialogueLine("personal_birthday.2", "イエスタデイ ワズ ア パーソナル バースデー オケージョン。"),
+                new DialogueLine("personal_anniversary.0", "パーソナル アニバーサリー イズ カミング アップ。"),
+                new DialogueLine("personal_anniversary.1", "トゥデイ イズ ア パーソナル アニバーサリー。"),
+                new DialogueLine("personal_anniversary.2", "イエスタデイ ワズ ア パーソナル アニバーサリー。"),
+                new DialogueLine("personal_occasion.0", "ア パーソナル オケージョン イズ カミング アップ。"),
+                new DialogueLine("personal_occasion.1", "トゥデイ イズ ア パーソナル オケージョン。"),
+                new DialogueLine("personal_occasion.2", "イエスタデイ ワズ ア パーソナル オケージョン。")
+        );
+    }
+
+    static DialogueLine personalLine(String kind, PersonalCalendarService.Stage stage) {
+        String family = "personal_" + (kind == null ? "occasion" : kind.toLowerCase(java.util.Locale.ROOT));
+        int index = stage == PersonalCalendarService.Stage.ADVANCE ? 0 : stage == PersonalCalendarService.Stage.CURRENT ? 1 : 2;
+        String key = family + "." + index;
+        return personalLines().stream().filter(line -> line.key().equals(key)).findFirst()
+                .orElseGet(() -> personalLines().stream().filter(line -> line.key().equals("personal_occasion." + index)).findFirst().orElse(null));
+    }
 }
