@@ -29,7 +29,7 @@ public final class PersonalCalendarService {
     public static final int SCHEMA_VERSION = 1;
     private static final ZoneId EASTERN = ZoneId.of("America/New_York");
     private static final Pattern OBJECT = Pattern.compile("\\{([^{}]*)\\}");
-    private static final Pattern FIELD = Pattern.compile("\\\"(label|kind)\\\"\\s*:\\s*\\\"((?:\\\\.|[^\\\"])*)\\\"|\\\"(month|day)\\\"\\s*:\\s*(\\d+)");
+    private static final Pattern FIELD = Pattern.compile("\\\"(label|kind)\\\"\\s*:\\s*\\\"((?:\\\\.|[^\\\"])*+)\\\"|\\\"(month|day)\\\"\\s*:\\s*(\\d+)");
     private static final Object LOCK = new Object();
 
     private final Path file;
