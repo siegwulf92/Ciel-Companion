@@ -26,6 +26,7 @@ import java.time.LocalDate;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -95,6 +96,12 @@ public class HabitTrackerService {
     private static volatile long lastPlaybackEvidenceAt = 0;
     private static volatile long lastConfirmedTransportAt = 0;
     private static volatile String lastConfirmedTransportState = "";
+    private static final ThreadLocal<Boolean> mediaTransportRetryable =
+            ThreadLocal.withInitial(() -> false);
+    private static final AtomicInteger mediaResumeRetryCount = new AtomicInteger();
+    private static final AtomicBoolean mediaResumeRetryScheduled = new AtomicBoolean(false);
+    private static final int MEDIA_RESUME_RETRY_LIMIT = 7;
+    private static final long MEDIA_RESUME_RETRY_BASE_DELAY_MS = 350L;
     private static volatile long lastMediaDeferredLogAt = 0;
     
     private static volatile long lastExceptionLogTime = 0;
@@ -831,17 +838,49 @@ public class HabitTrackerService {
     public static boolean pauseMediaForSpeech() { return mediaTransport("pause",true); }
     /** Read-only native identity/timeline preflight; never pauses or focuses a player. */
     public static boolean verifyMediaSessionForSpeech() { return mediaTransport("status",false); }
-    public static void resumeMediaAfterSpeech() { mediaTransport("resume",false); }
+    public static void resumeMediaAfterSpeech() {
+        // A duplicate queue-empty callback must not reset an already pending
+        // owner-bound retry sequence or create a second resume attempt.
+        if (mediaResumeRetryScheduled.get()) return;
+        mediaResumeRetryCount.set(0);
+        attemptMediaResumeAfterSpeech();
+    }
+    private static void attemptMediaResumeAfterSpeech() {
+        if (SpeechService.hasPendingSpeechWork()) return;
+        boolean resumed = mediaTransport("resume",false);
+        if (!resumed && mediaTransportRetryable.get()) scheduleMediaResumeRetry();
+    }
+    private static void scheduleMediaResumeRetry() {
+        int attempt = mediaResumeRetryCount.incrementAndGet();
+        if (attempt > MEDIA_RESUME_RETRY_LIMIT) {
+            System.out.println("[Media Transport] Resume retry limit reached; leaving ownership for the next verified observation.");
+            return;
+        }
+        if (!mediaResumeRetryScheduled.compareAndSet(false,true)) return;
+        long delay = Math.min(15_000L,
+                MEDIA_RESUME_RETRY_BASE_DELAY_MS << Math.min(attempt - 1, 5));
+        CompletableFuture.delayedExecutor(delay, TimeUnit.MILLISECONDS).execute(() -> {
+            mediaResumeRetryScheduled.set(false);
+            attemptMediaResumeAfterSpeech();
+        });
+    }
     /** True when the latest media observation already confirms the player is paused. */
     public static boolean isMediaPlaybackPaused() { return "PAUSED".equalsIgnoreCase(cachedPlaybackState); }
 
     private static boolean mediaTransport(String action,boolean requireChanged) {
         Process process=null;
+        mediaTransportRetryable.set(false);
         try {
             java.nio.file.Path root=ProjectPaths.root();
-            process=new ProcessBuilder(ProjectPaths.pythonBackgroundExecutable(),
+            ProcessBuilder transportBuilder=new ProcessBuilder(ProjectPaths.pythonBackgroundExecutable(),
                 root.resolve("Ciel/skills/ciel_media_transport.py").toString(),action)
-                .directory(root.toFile()).redirectError(ProcessBuilder.Redirect.DISCARD).start();
+                .directory(root.toFile());
+            if ("1".equals(System.getenv("CIEL_MEDIA_DIAGNOSTIC"))) {
+                transportBuilder.redirectError(ProcessBuilder.Redirect.INHERIT);
+            } else {
+                transportBuilder.redirectError(ProcessBuilder.Redirect.DISCARD);
+            }
+            process=transportBuilder.start();
             final Process running=process;
             var output=CompletableFuture.supplyAsync(() -> {
                 try {return new String(running.getInputStream().readNBytes(16384),StandardCharsets.UTF_8);}
@@ -850,14 +889,18 @@ public class HabitTrackerService {
             if(!process.waitFor(25,TimeUnit.SECONDS))throw new IOException("Transport timeout");
             JsonObject result=JsonParser.parseString(output.get(1,TimeUnit.SECONDS)).getAsJsonObject();
             boolean confirmed=result.has("confirmed")&&result.get("confirmed").getAsBoolean();
+            boolean accepted=result.has("accepted")&&result.get("accepted").getAsBoolean();
+            boolean alreadyOwned=result.has("already_owned")&&result.get("already_owned").getAsBoolean();
             boolean changed=result.has("changed")&&result.get("changed").getAsBoolean();
-            System.out.println("[Media Transport] action="+action+" exit="+process.exitValue()+" confirmed="+confirmed+" changed="+changed
+            mediaTransportRetryable.set(result.has("retryable")&&result.get("retryable").getAsBoolean());
+            System.out.println("[Media Transport] action="+action+" exit="+process.exitValue()+" confirmed="+confirmed+" accepted="+accepted+" already_owned="+alreadyOwned+" changed="+changed
                 +" state="+(result.has("state")?result.get("state").getAsString():"unknown")
                 +" method="+(result.has("method")?result.get("method").getAsString():"unknown")
                 +" target="+(result.has("target")?result.get("target").getAsString():"unknown")
                 +" reason="+(result.has("reason")?result.get("reason").getAsString():"state verified"));
-            boolean success = process.exitValue()==0 && confirmed && (!requireChanged||changed);
-            if (success) {
+            boolean success = process.exitValue()==0 && (confirmed || accepted || alreadyOwned)
+                    && (!requireChanged||changed||alreadyOwned);
+            if (success && confirmed) {
                 String observedState = result.has("state") ? result.get("state").getAsString() : "";
                 lastConfirmedTransportState = "status".equalsIgnoreCase(action)
                         ? observedState.toUpperCase(java.util.Locale.ROOT)
