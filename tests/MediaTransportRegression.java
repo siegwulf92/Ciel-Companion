@@ -22,6 +22,13 @@ public class MediaTransportRegression {
         server.start();
         try {
             Class<?> tracker = Class.forName("com.cielcompanion.service.HabitTrackerService");
+            var retryLimit = tracker.getDeclaredField("MEDIA_RESUME_RETRY_LIMIT");
+            retryLimit.setAccessible(true);
+            if (retryLimit.getInt(null) != 7) throw new AssertionError("Resume retry window is not bounded");
+            Class<?> speech = Class.forName("com.cielcompanion.service.AzureSpeechService");
+            var preroll = speech.getDeclaredField("SPEAKER_PREROLL_MILLIS");
+            preroll.setAccessible(true);
+            if (preroll.getInt(null) < 1000) throw new AssertionError("Speaker wake pre-roll is too short");
             Method call = tracker.getDeclaredMethod("getActiveMediaData", String.class, String.class, boolean.class);
             call.setAccessible(true);
             String valid = "{\"contract_version\":1,\"dom\":\"PLATFORM: Stremio\\n\",\"metadata_update\":false,\"playback_state\":\"UNCONFIRMED\",\"current_time_sec\":-1,\"duration_minutes\":-1}";

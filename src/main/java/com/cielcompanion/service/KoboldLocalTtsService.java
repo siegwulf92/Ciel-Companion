@@ -55,7 +55,10 @@ public final class KoboldLocalTtsService {
             Files.createDirectories(Path.of(".local"));
             wav = Path.of(".local", "qwen-local-" + UUID.randomUUID() + ".wav");
             Files.write(wav, audio);
-            boolean played = AzureSpeechService.playProviderWavFile(wav.toFile(), "QwenLocal", false, text);
+            // Local Qwen output uses the same physical speaker path as hosted
+            // speech.  Keep the existing hardware wake pre-roll enabled so a
+            // sleeping output device does not clip the first phoneme.
+            boolean played = AzureSpeechService.playProviderWavFile(wav.toFile(), "QwenLocal", true, text);
             System.out.println("[Local Qwen TTS] " + (played ? "completed" : "failed") + " voice="
                     + Settings.getLocalTtsReferenceFileName());
             return played;
