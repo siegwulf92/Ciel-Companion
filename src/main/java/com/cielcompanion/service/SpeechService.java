@@ -265,25 +265,35 @@ public class SpeechService {
             CompletableFuture.delayedExecutor(SPEECH_HANDOFF_SETTLE_MS, TimeUnit.MILLISECONDS).execute(() -> {
                 synchronized (pauseLock) {
                     if (speechQueueCount.get() == 0) {
-                        if (mediaWasPausedForSpeech) {
-                            System.out.println("Ciel Debug: Global Speech Queue empty. Restoring media playback.");
-                            mediaWasPausedForSpeech = false;
-                            HabitTrackerService.resumeMediaAfterSpeech();
+                        try {
+                            if (mediaWasPausedForSpeech) {
+                                boolean orbHidden = CielState.getCielGui()
+                                        .map(gui -> gui.hideBeforeMediaResume())
+                                        .orElse(true);
+                                if (orbHidden) {
+                                    System.out.println("Ciel Debug: Global Speech Queue empty. Restoring media playback.");
+                                    mediaWasPausedForSpeech = false;
+                                    HabitTrackerService.resumeMediaAfterSpeech();
+                                } else {
+                                    System.err.println("[Media Transport] Orb hide did not complete; leaving owned media paused.");
+                                }
+                            }
+                            if (gameWasPausedForSpeech) {
+                                System.out.println("Ciel Debug: Global Speech Queue empty. Restoring game.");
+                                gameWasPausedForSpeech = false;
+                                try {
+                                    Robot robot = new Robot();
+                                    AzureSpeechService.isSimulatingKeystroke = true;
+                                    AzureSpeechService.lastSimulatedInputTime = System.currentTimeMillis();
+                                    robot.keyPress(KeyEvent.VK_ESCAPE);
+                                    robot.keyRelease(KeyEvent.VK_ESCAPE);
+                                    Thread.sleep(100);
+                                    AzureSpeechService.isSimulatingKeystroke = false;
+                                } catch (AWTException | InterruptedException ignored) {}
+                            }
+                        } finally {
+                            CielState.getCielGui().ifPresent(gui -> gui.setState(CielGui.GuiState.IDLE));
                         }
-                        if (gameWasPausedForSpeech) {
-                            System.out.println("Ciel Debug: Global Speech Queue empty. Restoring game.");
-                            gameWasPausedForSpeech = false;
-                            try {
-                                Robot robot = new Robot();
-                                AzureSpeechService.isSimulatingKeystroke = true;
-                                AzureSpeechService.lastSimulatedInputTime = System.currentTimeMillis();
-                                robot.keyPress(KeyEvent.VK_ESCAPE);
-                                robot.keyRelease(KeyEvent.VK_ESCAPE);
-                                Thread.sleep(100);
-                                AzureSpeechService.isSimulatingKeystroke = false;
-                            } catch (AWTException | InterruptedException ignored) {}
-                        }
-                        CielState.getCielGui().ifPresent(gui -> gui.setState(CielGui.GuiState.IDLE));
                     }
                 }
             });

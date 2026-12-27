@@ -10,6 +10,8 @@ import java.awt.geom.Ellipse2D;
 import java.awt.geom.Point2D;
 import java.awt.RadialGradientPaint;
 import java.util.Random;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.TimeUnit;
 
 public class CielGui {
@@ -122,6 +124,44 @@ public class CielGui {
 
     public boolean isSpeaking() {
         return panel != null && panel.isSpeaking();
+    }
+
+    /**
+     * Hide the activity window synchronously before media ownership is
+     * restored. The bounded EDT handoff avoids an always-on-top orb remaining
+     * in front of the player while a resume control is dispatched.
+     */
+    public boolean hideBeforeMediaResume() {
+        pendingState = GuiState.IDLE;
+        CielPanel targetPanel = panel;
+        Runnable hide = () -> {
+            if (targetPanel != null) targetPanel.clearSpeechLevel();
+            if (frame != null) {
+                frame.setVisible(false);
+                frame.setAlwaysOnTop(false);
+            }
+        };
+        if (frame == null) return true;
+        if (SwingUtilities.isEventDispatchThread()) {
+            hide.run();
+            return true;
+        }
+        CountDownLatch completed = new CountDownLatch(1);
+        AtomicBoolean hidden = new AtomicBoolean(false);
+        SwingUtilities.invokeLater(() -> {
+            try {
+                hide.run();
+                hidden.set(!frame.isVisible());
+            } finally {
+                completed.countDown();
+            }
+        });
+        try {
+            return completed.await(250, TimeUnit.MILLISECONDS) && hidden.get();
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
     }
 
     public void clearSpeechLevel() {
