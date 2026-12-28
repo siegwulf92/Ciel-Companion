@@ -6,9 +6,13 @@ import com.cielcompanion.service.Settings;
 import com.cielcompanion.service.SpeechService;
 import com.cielcompanion.service.SystemMonitor;
 import com.cielcompanion.service.SystemMonitor.SystemMetrics;
-import com.cielcompanion.service.SystemMonitor.ProcessInfo;
+import com.cielcompanion.service.ApcUpsService;
+import com.cielcompanion.service.FixedLineSpeechCache;
+import com.cielcompanion.service.KoboldLocalTtsManager;
+import com.cielcompanion.service.ResourcePressurePolicy;
 import com.cielcompanion.mood.Emotion;
 import com.cielcompanion.dnd.CombatTrackerService;
+import com.cielcompanion.memory.stwm.ShortTermMemoryService;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -18,7 +22,6 @@ import java.nio.file.Paths;
 import java.nio.file.StandardOpenOption;
 import java.time.LocalDate;
 import java.util.LinkedList;
-import java.util.Optional;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.ScheduledExecutorService;
@@ -31,10 +34,10 @@ public class ObserverService {
     private static final LinkedList<String> transcriptBuffer = new LinkedList<>();
     private static ScheduledExecutorService observerScheduler;
     
-    private static volatile long lastSystemWarningTime = 0;
-    private static volatile long lastSystemPressureSuppressionLogTime = 0;
-    private static final com.cielcompanion.service.SystemPressureWindow systemPressure =
-            new com.cielcompanion.service.SystemPressureWindow();
+    private static final ResourcePressurePolicy resourcePressurePolicy = new ResourcePressurePolicy();
+    private static final String RESOURCE_WARNING_KEY = "alert.resource.pressure";
+    private static final String RESOURCE_WARNING_TEXT =
+            "システム リソース ガ タカクナッテ イマス。 ヒツヨウ ニ オウジテ オプショナル リソース オ リリース シマス。";
     private static volatile String currentForegroundApp = "";
     private static long appFocusStartTime = System.currentTimeMillis();
     private static volatile boolean hasWarnedForFatigue = false;
@@ -126,39 +129,39 @@ public class ObserverService {
         
         // --- 1. Proactive System Guardian (RAM/CPU Overload) ---
         long now = System.currentTimeMillis();
-        if (systemPressure.observe(metrics.cpuLoadPercent(), metrics.memoryUsagePercent(), now)
-            && (now - lastSystemWarningTime > 5 * 60 * 1000)) {
-            
-            Optional<ProcessInfo> topProc = SystemMonitor.getTopProcessByMemory();
-            
-            if (topProc.isPresent()) {
-                String procName = topProc.get().name() == null ? "" : topProc.get().name().toLowerCase(java.util.Locale.ROOT).trim();
-                
-                // Do not turn Windows maintenance, Defender, or a bogus idle
-                // sample into a spoken interruption.  Keep a concise, cooled
-                // diagnostic so the cause remains visible in the log.
-                if (!SystemMonitor.isBackgroundMaintenanceProcess(procName)) {
-                    lastSystemWarningTime = now;
-                    
-                    
-                    // Report measured local pressure directly. A queued model
-                    // response may arrive after the spike has already passed,
-                    // and must not invent a server problem or user instruction.
-                    System.out.printf(java.util.Locale.ROOT,
-                            "[System Guardian] sustained_pressure cpu=%.1f%% ram=%.1f%% top_process=%s%n",
-                            metrics.cpuLoadPercent(), metrics.memoryUsagePercent(), topProc.get().name());
-                    String measuredWarning = String.format(java.util.Locale.ROOT,
-                            "[Concerned] Memory usage has stayed above 95 percent. It is currently %.0f percent.",
-                            metrics.memoryUsagePercent());
-                    extractAndSpeak(measuredWarning);
-                    return; 
-                } else if (now - lastSystemPressureSuppressionLogTime > 5 * 60 * 1000) {
-                    lastSystemPressureSuppressionLogTime = now;
-                    lastSystemWarningTime = now;
-                    System.out.printf(java.util.Locale.ROOT,
-                            "[System Guardian] sustained_pressure_suppressed cpu=%.1f%% ram=%.1f%% top_process=%s reason=background-maintenance%n",
-                            metrics.cpuLoadPercent(), metrics.memoryUsagePercent(), procName);
-                }
+        boolean gaming = ShortTermMemoryService.getMemory().isInGamingSession()
+                || "Gaming".equalsIgnoreCase(com.cielcompanion.service.HabitTrackerService.getCurrentCategory());
+        boolean readyForResourceAction = !SpeechService.hasPendingSpeechWork()
+                && AIEngine.getActiveTaskCount() == 0
+                && !ApcUpsService.isQuiesced()
+                && !metrics.isPlayingMedia();
+        // The TTS manager owns the only pressure/release lifecycle. Do not
+        // call shutdown here: that would clear its adaptive pressure lease and
+        // let the supervisor immediately recreate the renderer.
+        KoboldLocalTtsManager.handleRoutinePressure(
+                gaming, metrics.cpuLoadPercent(), metrics.memoryUsagePercent(), now);
+        ResourcePressurePolicy.Decision pressureDecision = resourcePressurePolicy.observe(
+                metrics.cpuLoadPercent(), metrics.memoryUsagePercent(), now, gaming, readyForResourceAction);
+        if (pressureDecision.action() != ResourcePressurePolicy.Action.NONE) {
+            System.out.printf(java.util.Locale.ROOT,
+                    "[System Guardian] pressure_action=%s gaming=%s reason=%s cpu=%.1f%% ram=%.1f%%%n",
+                    pressureDecision.action(), gaming, pressureDecision.reason(),
+                    metrics.cpuLoadPercent(), metrics.memoryUsagePercent());
+        }
+        if (pressureDecision.action() == ResourcePressurePolicy.Action.RECLAIM_SILENT) {
+            // The manager has already applied the owner- and generation-fenced
+            // release above. This branch is intentionally log-only.
+            System.out.println("[System Guardian] pressure_reclaim_delegated=tts-manager");
+        } else if (pressureDecision.action() == ResourcePressurePolicy.Action.ATTEMPT_CACHED_WARNING) {
+            FixedLineSpeechCache.Result result = FixedLineSpeechCache.tryPlayCachedOnly(
+                    RESOURCE_WARNING_TEXT, RESOURCE_WARNING_KEY, "ja-JP",
+                    ObserverService::resourceWarningPlaybackAllowed);
+            if (result == FixedLineSpeechCache.Result.BLOCKED) {
+                System.out.println("[System Guardian] resource_warning_skipped reason=state-changed-before-cache-play");
+            } else if (result == FixedLineSpeechCache.Result.MISS) {
+                System.out.println("[System Guardian] resource_warning_skipped reason=verified-cache-miss");
+            } else {
+                System.out.printf("[System Guardian] resource_warning_cache_result=%s%n", result);
             }
         }
 
@@ -212,6 +215,21 @@ public class ObserverService {
             System.err.println("Ciel Warning: Observer evaluation failed.");
             return null;
         });
+    }
+
+    /** Rechecks mutable safety state immediately before a cached warning can play. */
+    private static boolean resourceWarningPlaybackAllowed() {
+        try {
+            boolean gamingNow = ShortTermMemoryService.getMemory().isInGamingSession()
+                    || "Gaming".equalsIgnoreCase(com.cielcompanion.service.HabitTrackerService.getCurrentCategory());
+            return !gamingNow
+                    && !SpeechService.hasPendingSpeechWork()
+                    && AIEngine.getActiveTaskCount() == 0
+                    && !ApcUpsService.isQuiesced()
+                    && !SystemMonitor.getSystemMetrics().isPlayingMedia();
+        } catch (RuntimeException unavailable) {
+            return false;
+        }
     }
 
     private static void extractAndSpeak(String text) {

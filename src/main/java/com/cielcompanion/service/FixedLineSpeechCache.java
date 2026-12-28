@@ -16,6 +16,7 @@ import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.BooleanSupplier;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
@@ -23,7 +24,7 @@ import java.util.regex.Pattern;
 
 /** Optional, manifest-bound cache for known startup lines. */
 public final class FixedLineSpeechCache {
-    enum Result { MISS, HIT, DUPLICATE }
+    public enum Result { MISS, HIT, DUPLICATE, BLOCKED }
 
     private static final long MAX_MANIFEST_BYTES = 128 * 1024L;
     private static final long MAX_WAV_BYTES = 16 * 1024 * 1024L;
@@ -49,8 +50,18 @@ public final class FixedLineSpeechCache {
         }
     }
 
+    /**
+     * Plays only an already verified fixed-line WAV.  A miss never invokes a
+     * speech provider, starts a model, or falls back to synthesis.
+     */
     static Result tryPlay(String text, String key, String languageCode) {
+        return tryPlay(text, key, languageCode, () -> true);
+    }
+
+    private static Result tryPlay(String text, String key, String languageCode,
+                                  BooleanSupplier playbackAllowed) {
         try {
+            if (playbackAllowed == null || !playbackAllowed.getAsBoolean()) return Result.BLOCKED;
             VerifiedAudio verifiedAudio = resolveVerifiedAudio(text, key, languageCode);
             if (verifiedAudio == null) return Result.MISS;
             byte[] bytes = verifiedAudio.bytes();
@@ -60,6 +71,7 @@ public final class FixedLineSpeechCache {
             Path verified = Files.createTempFile("ciel-fixed-line-", ".wav");
             try {
                 Files.write(verified, bytes);
+                if (!playbackAllowed.getAsBoolean()) return Result.BLOCKED;
                 if (!AzureSpeechService.playProviderWavFile(verified.toFile(), key, false, verifiedAudio.text())) return Result.MISS;
                 FINISHED.add(identity);
                 return Result.HIT;
@@ -70,6 +82,20 @@ public final class FixedLineSpeechCache {
         } catch (Exception ignored) {
             return Result.MISS;
         }
+    }
+
+    /**
+     * Public cache-only seam for guarded system notices. A miss never invokes
+     * a speech provider, starts a model, or falls back to synthesis.
+     */
+    public static Result tryPlayCachedOnly(String text, String key, String languageCode) {
+        return tryPlay(text, key, languageCode);
+    }
+
+    /** Cache-only playback with a last-moment owner/safety gate. */
+    public static Result tryPlayCachedOnly(String text, String key, String languageCode,
+                                           BooleanSupplier playbackAllowed) {
+        return tryPlay(text, key, languageCode, playbackAllowed);
     }
 
     /** Test-only readback of the exact production manifest/path selector. */

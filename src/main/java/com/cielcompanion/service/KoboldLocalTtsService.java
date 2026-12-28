@@ -118,13 +118,17 @@ public final class KoboldLocalTtsService {
 
     private static byte[] generateWav(String text, long readTimeout, boolean background) {
         if (!isConfigured() || text == null || text.isBlank()) return null;
-        if (!KoboldLocalTtsManager.requestReady()) {
-            System.out.println("[Local Qwen TTS] skipped reason=runner-not-ready");
+        if (!KoboldLocalTtsManager.beginGeneration(!background)) {
+            System.out.println("[Local Qwen TTS] skipped reason=renderer-release-in-progress");
             return null;
         }
         HttpURLConnection connection = null;
         long startedNanos = System.nanoTime();
         try {
+        if (!KoboldLocalTtsManager.requestReady(!background)) {
+                System.out.println("[Local Qwen TTS] skipped reason=runner-not-ready");
+                return null;
+            }
             URI endpoint = URI.create(Settings.getLocalTtsKoboldEndpoint().replaceAll("/+$", "") + "/v1/audio/speech");
             connection = (HttpURLConnection) endpoint.toURL().openConnection();
             connection.setRequestMethod("POST");
@@ -204,6 +208,7 @@ public final class KoboldLocalTtsService {
             return null;
         } finally {
             if (connection != null) connection.disconnect();
+            KoboldLocalTtsManager.endGeneration();
         }
     }
 

@@ -85,6 +85,9 @@ public final class KoboldLocalTtsManagerRegression {
         supervisorRecoversWithoutSpeech();
         concurrencyRegression();
         prewarmYieldsToActiveCommentary();
+        pressurePolicyRegression();
+        pressureLeaseConcurrencyRegression();
+        pressureRetiringProcessRegression();
         long prewarmBudget = KoboldLocalTtsService.backgroundReadTimeoutMillisForTests("ア".repeat(72));
         if (prewarmBudget < 120_000L || prewarmBudget > 180_000L) {
             throw new AssertionError("slow fixed-line prewarm budget is not bounded: " + prewarmBudget);
@@ -98,6 +101,128 @@ public final class KoboldLocalTtsManagerRegression {
             throw new AssertionError("prewarm does not yield promptly to active commentary");
         }
         System.out.println("Kobold local TTS manager regression passed");
+    }
+
+    private static void pressurePolicyRegression() {
+        if (!KoboldLocalTtsManager.shouldHoldWarmupForPressure(true, true, false, false)
+                || KoboldLocalTtsManager.shouldHoldWarmupForPressure(true, true, true, false)
+                || KoboldLocalTtsManager.shouldHoldWarmupForPressure(true, true, false, true)
+                || !KoboldLocalTtsManager.shouldHoldWarmupForPressure(false, true, false, false)) {
+            throw new AssertionError("pressure warm-up gate ignored lifecycle or synthesis fences");
+        }
+        long clearSince = 1_000_000L;
+        if (KoboldLocalTtsManager.pressureRecoveryReady(true, true, clearSince + 59_999L, clearSince)
+                || !KoboldLocalTtsManager.pressureRecoveryReady(true, true, clearSince + 60_000L, clearSince)
+                || KoboldLocalTtsManager.pressureRecoveryReady(false, true, clearSince, clearSince)
+                || KoboldLocalTtsManager.pressureRecoveryReady(true, false, clearSince + 60_000L, clearSince)) {
+            throw new AssertionError("pressure recovery hysteresis is not bounded and fail-closed");
+        }
+        if (!KoboldLocalTtsManager.shouldReleaseForPressure(true, true, false, false, true)
+                || !KoboldLocalTtsManager.shouldReleaseForPressure(false, true, false, false, true)) {
+            throw new AssertionError("sustained pressure did not release an idle owned renderer");
+        }
+        if (KoboldLocalTtsManager.shouldReleaseForPressure(true, false, false, false, true)
+                || KoboldLocalTtsManager.shouldReleaseForPressure(true, true, true, false, true)
+                || KoboldLocalTtsManager.shouldReleaseForPressure(true, true, false, true, true)
+                || KoboldLocalTtsManager.shouldReleaseForPressure(true, true, false, false, false)) {
+            throw new AssertionError("pressure policy unloaded outside its ownership or speech fence");
+        }
+    }
+
+    private static void pressureLeaseConcurrencyRegression() throws Exception {
+        AtomicInteger launches = new AtomicInteger();
+        AtomicReference<FakeProcess> processRef = new AtomicReference<>();
+        AtomicBoolean endpointUp = new AtomicBoolean();
+        KoboldLocalTtsManager.Config config = new KoboldLocalTtsManager.Config(
+                URI.create("http://127.0.0.1:5119"),
+                Path.of("C:\\qwen\\koboldcpp.exe"), Path.of("C:\\qwen\\model.gguf"),
+                Path.of("C:\\qwen"),
+                (command, directory) -> {
+                    launches.incrementAndGet();
+                    FakeProcess process = new FakeProcess();
+                    processRef.set(process);
+                    endpointUp.set(true);
+                    return process;
+                }, endpoint -> endpointUp.get(), () -> true, "pressure-lease");
+        KoboldLocalTtsManager.setTestConfigForTests(config);
+        try {
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            while (!KoboldLocalTtsManager.requestReady() && System.nanoTime() < deadline) Thread.sleep(10);
+            if (launches.get() != 1) throw new AssertionError("pressure fixture did not start once");
+            FakeProcess process = processRef.get();
+            long now = System.currentTimeMillis();
+            if (!KoboldLocalTtsManager.beginGeneration(true)) throw new AssertionError("generation lease denied");
+            KoboldLocalTtsManager.pressureTickForTests(true, 0, 96, now);
+            KoboldLocalTtsManager.pressureTickForTests(true, 0, 96, now + 15_000);
+            KoboldLocalTtsManager.pressureTickForTests(true, 0, 96, now + 45_000);
+            if (process.destroyCount.get() != 0 || !process.isAlive()) {
+                throw new AssertionError("active generation was released under pressure");
+            }
+            KoboldLocalTtsManager.endGeneration();
+
+            if (!KoboldLocalTtsManager.supervisorTickForTests(true, 0, 96, now + 60_000)
+                    || process.destroyCount.get() != 1) {
+                throw new AssertionError("idle owned renderer was not released after sustained pressure");
+            }
+            KoboldLocalTtsManager.supervisorTickForTests(true, 0, 96, now + 75_000);
+            if (launches.get() != 1) throw new AssertionError("supervisor relaunched during pressure hold");
+            KoboldLocalTtsManager.supervisorTickForTests(true, 0, Double.NaN, now + 90_000);
+            if (launches.get() != 1) throw new AssertionError("invalid telemetry escaped pressure hold");
+            KoboldLocalTtsManager.supervisorTickForTests(true, 0, 89, now + 100_000);
+            if (launches.get() != 1) throw new AssertionError("recovery reloaded before low-pressure hold");
+            KoboldLocalTtsManager.supervisorTickForTests(true, 0, 89, now + 220_000);
+            if (launches.get() != 1) throw new AssertionError("stale low sample bridged an observation gap");
+            KoboldLocalTtsManager.supervisorTickForTests(true, 0, 89, now + 280_000);
+            if (launches.get() != 1) throw new AssertionError("foreign listener was adopted during recovery");
+            endpointUp.set(false);
+            KoboldLocalTtsManager.supervisorTickForTests(true, 0, 89, now + 281_000);
+            deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            while (launches.get() < 2 && System.nanoTime() < deadline) Thread.sleep(10);
+            if (launches.get() != 2) throw new AssertionError("low-pressure recovery did not reload once");
+        } finally {
+            KoboldLocalTtsManager.shutdown();
+            KoboldLocalTtsManager.clearTestConfigForTests();
+        }
+    }
+
+    private static void pressureRetiringProcessRegression() throws Exception {
+        AtomicBoolean endpointUp = new AtomicBoolean();
+        AtomicReference<DelayedFakeProcess> processRef = new AtomicReference<>();
+        KoboldLocalTtsManager.Config config = new KoboldLocalTtsManager.Config(
+                URI.create("http://127.0.0.1:5119"),
+                Path.of("C:\\qwen\\koboldcpp.exe"), Path.of("C:\\qwen\\model.gguf"),
+                Path.of("C:\\qwen"),
+                (command, directory) -> {
+                    DelayedFakeProcess process = new DelayedFakeProcess();
+                    processRef.set(process);
+                    endpointUp.set(true);
+                    return process;
+                }, endpoint -> endpointUp.get(), () -> true, "pressure-delayed-retire");
+        KoboldLocalTtsManager.setTestConfigForTests(config);
+        try {
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            while (!KoboldLocalTtsManager.requestReady() && System.nanoTime() < deadline) Thread.sleep(10);
+            DelayedFakeProcess process = processRef.get();
+            long now = System.currentTimeMillis();
+            KoboldLocalTtsManager.pressureTickForTests(true, 0, 96, now);
+            KoboldLocalTtsManager.pressureTickForTests(true, 0, 96, now + 15_000);
+            KoboldLocalTtsManager.pressureTickForTests(true, 0, 96, now + 45_000);
+            if (process.destroyCount.get() != 1 || !process.isAlive()) {
+                throw new AssertionError("delayed retirement fixture did not retain the retiring owner");
+            }
+            if (KoboldLocalTtsManager.beginGeneration(false)) {
+                throw new AssertionError("background generation crossed delayed retirement fence");
+            }
+            process.die();
+            KoboldLocalTtsManager.pressureTickForTests(true, 0, 96, now + 60_000);
+            if (!KoboldLocalTtsManager.beginGeneration(true)) {
+                throw new AssertionError("retirement fence did not clear after verified owner exit");
+            }
+            KoboldLocalTtsManager.endGeneration();
+        } finally {
+            KoboldLocalTtsManager.shutdown();
+            KoboldLocalTtsManager.clearTestConfigForTests();
+        }
     }
 
     private static void hashDoesNotHoldLifecycleLock() throws Exception {
@@ -542,6 +667,14 @@ public final class KoboldLocalTtsManagerRegression {
             if (alive) destroyCount.incrementAndGet();
             alive = false;
         }
+        void die() { alive = false; }
+    }
+
+    private static final class DelayedFakeProcess implements KoboldLocalTtsManager.ProcessHandleLike {
+        private volatile boolean alive = true;
+        private final AtomicInteger destroyCount = new AtomicInteger();
+        @Override public boolean isAlive() { return alive; }
+        @Override public void destroy() { destroyCount.incrementAndGet(); }
         void die() { alive = false; }
     }
 }
