@@ -1,5 +1,6 @@
 package com.cielcompanion.service;
 
+import com.cielcompanion.memory.stwm.ShortTermMemoryService;
 import com.cielcompanion.util.ProjectPaths;
 
 import java.io.InputStream;
@@ -69,6 +70,9 @@ public final class KoboldLocalTtsManager {
     private static final long RETRY_MAX_NANOS = Duration.ofMinutes(1).toNanos();
     private static final long READY_TIMEOUT_MILLIS = 30_000L;
     private static final long READY_TTL_NANOS = Duration.ofSeconds(2).toNanos();
+    private static final long PRESSURE_RECOVERY_HOLD_MILLIS = 60_000L;
+    private static final double PRESSURE_RECOVERY_MAX_PERCENT = 90.0;
+    private static final SystemPressureWindow PRESSURE = new SystemPressureWindow();
     /**
      * Windows launches the hidden bootstrap through pythonw so KoboldCpp does
      * not create a console window.  Keep that bootstrap alive as a supervisor
@@ -162,6 +166,12 @@ public final class KoboldLocalTtsManager {
     private static String inFlightIdentity;
     private static ReadyState readyState;
     private static ScheduledFuture<?> supervisorTask;
+    private static boolean pressureSuspended;
+    private static long pressureClearSinceMillis = -1L;
+    private static long generationLeases;
+    private static boolean pressureReleaseInProgress;
+    private static ProcessHandleLike pressureRetiringProcess;
+    private static long lastPressureSampleMillis = -1L;
     private static volatile Config testConfig;
     private static final Map<Path, FileStamp> verifiedFiles = new HashMap<>();
 
@@ -310,14 +320,26 @@ public final class KoboldLocalTtsManager {
 
     /** Non-blocking speech-path entry point; cold start and crash recovery run off the speech executor. */
     public static boolean requestReady() {
+        return requestReady(true);
+    }
+
+    static boolean requestReady(boolean interactiveDemand) {
         if (!qwenEnabled()) {
             shutdown();
             return false;
+        }
+        synchronized (LOCK) {
+            clearRetiringIfExitedLocked(System.currentTimeMillis());
+            if (pressureReleaseInProgress || (!interactiveDemand && pressureSuspended)) return false;
         }
         String identity = currentIdentity();
         ProcessHandleLike staleToStop = null;
         long generation;
         synchronized (LOCK) {
+            // Recheck at the reservation point after identity/configuration
+            // work that intentionally runs outside LOCK.
+            clearRetiringIfExitedLocked(System.currentTimeMillis());
+            if (pressureReleaseInProgress || (!interactiveDemand && pressureSuspended)) return false;
             if (readyState != null) {
                 boolean sameOwnedProcess = readyState.identity.equals(identity)
                         && managedProcess == readyState.process
@@ -400,7 +422,7 @@ public final class KoboldLocalTtsManager {
      * phase without creating a duplicate helper.
      */
     public static boolean warmAsync() {
-        return requestReady();
+        return requestReady(false);
     }
 
     /**
@@ -424,29 +446,203 @@ public final class KoboldLocalTtsManager {
             shutdown();
             return;
         }
-        requestReady();
+        if (!pressureTick()) requestReady(false);
+    }
+
+    /**
+     * Observes routine pressure through the manager's single lifecycle fence.
+     * Only an idle renderer owned by this manager can be released; speech and
+     * generation leases fence the release, and explicit speech can still
+     * cold-start the runner after the pressure episode.
+     */
+    public static boolean handleRoutinePressure(boolean gaming, double cpu, double ram, long now) {
+        return pressureTick(gaming, cpu, ram, now);
+    }
+
+    private static boolean pressureTick() {
+        SystemMonitor.SystemMetrics metrics;
+        try {
+            metrics = SystemMonitor.getSystemMetrics();
+        } catch (RuntimeException unavailable) {
+            // Unknown telemetry must never trigger a destructive unload. Keep
+            // a pressure-suspended runner suspended until a later good sample.
+            synchronized (LOCK) { return pressureSuspended; }
+        }
+        boolean gaming = ShortTermMemoryService.getMemory().isInGamingSession()
+                || "Gaming".equalsIgnoreCase(HabitTrackerService.getCurrentCategory());
+        return pressureTick(gaming, metrics.cpuLoadPercent(), metrics.memoryUsagePercent(),
+                System.currentTimeMillis());
+    }
+
+    static boolean pressureTickForTests(boolean gaming, double cpu, double ram, long now) {
+        return pressureTick(gaming, cpu, ram, now);
+    }
+
+    static boolean supervisorTickForTests(boolean gaming, double cpu, double ram, long now) {
+        boolean held = pressureTick(gaming, cpu, ram, now);
+        if (!held) requestReady(false);
+        return held;
+    }
+
+    private static boolean pressureTick(boolean gaming, double cpu, double ram, long now) {
+        boolean validSample = Double.isFinite(ram) && ram >= 0 && ram <= 100;
+        boolean lowSample = validSample && ram <= PRESSURE_RECOVERY_MAX_PERCENT;
+        boolean sustained = PRESSURE.observe(cpu, ram, now);
+        ProcessHandleLike released = null;
+        boolean held = false;
+        synchronized (LOCK) {
+            if (lastPressureSampleMillis >= 0
+                    && (now < lastPressureSampleMillis || now - lastPressureSampleMillis > 90_000L)) {
+                pressureClearSinceMillis = -1L;
+            }
+            lastPressureSampleMillis = now;
+            clearRetiringIfExitedLocked(now);
+            if (pressureReleaseInProgress) return true;
+            if (pressureSuspended && lowSample) {
+                if (pressureClearSinceMillis < 0) pressureClearSinceMillis = now;
+                if (!pressureRecoveryReady(gaming, lowSample, now, pressureClearSinceMillis)) return true;
+                pressureSuspended = false;
+                pressureClearSinceMillis = -1L;
+            } else if (pressureSuspended) {
+                pressureClearSinceMillis = -1L;
+            }
+            boolean speechPending = SpeechService.hasPendingSpeechWork();
+            boolean generationActive = generationLeases > 0;
+            boolean ownedAlive = managedProcess != null && managedProcess.isAlive();
+            if (shouldHoldWarmupForPressure(gaming, sustained, speechPending, generationActive)) {
+                pressureSuspended = true;
+                pressureClearSinceMillis = -1L;
+                held = true;
+                if (shouldReleaseForPressure(gaming, sustained, speechPending,
+                        generationActive, ownedAlive)) {
+                    released = preparePressureReleaseLocked();
+                }
+            } else if (pressureSuspended) {
+                return true;
+            }
+        }
+        if (released != null) finishPressureRelease(released);
+        return released != null || held;
+    }
+
+    /** Pure policy boundary kept small enough for hardware-free regression tests. */
+    static boolean shouldReleaseForPressure(boolean gaming, boolean sustainedPressure,
+                                            boolean speechPending, boolean generationActive,
+                                            boolean ownedProcessAlive) {
+        return sustainedPressure && !speechPending && !generationActive && ownedProcessAlive;
+    }
+
+    static boolean shouldHoldWarmupForPressure(boolean gaming, boolean sustainedPressure,
+                                               boolean speechPending, boolean generationActive) {
+        return sustainedPressure && !speechPending && !generationActive;
+    }
+
+    static boolean pressureRecoveryReady(boolean gaming, boolean lowSample, long nowMillis,
+                                         long clearSinceMillis) {
+        if (!lowSample || clearSinceMillis < 0 || nowMillis < clearSinceMillis) return false;
+        return nowMillis - clearSinceMillis >= PRESSURE_RECOVERY_HOLD_MILLIS;
+    }
+
+    static boolean beginGeneration(boolean interactiveDemand) {
+        synchronized (LOCK) {
+            clearRetiringIfExitedLocked(System.currentTimeMillis());
+            if (pressureReleaseInProgress || (!interactiveDemand && pressureSuspended)) return false;
+            generationLeases++;
+            return true;
+        }
+    }
+
+    static void endGeneration() {
+        synchronized (LOCK) {
+            if (generationLeases > 0) generationLeases--;
+        }
+    }
+
+    private static void clearRetiringIfExitedLocked(long now) {
+        if (pressureReleaseInProgress && pressureRetiringProcess != null
+                && !pressureRetiringProcess.isAlive()) {
+            pressureRetiringProcess = null;
+            pressureReleaseInProgress = false;
+            pressureClearSinceMillis = -1L;
+            PRESSURE.observe(0, 0, now);
+        }
+    }
+
+    /** Must run under LOCK; marks the fence before any slow process operation. */
+    private static ProcessHandleLike preparePressureReleaseLocked() {
+        if (pressureReleaseInProgress || startInFlight || generationLeases > 0
+                || managedProcess == null || !managedProcess.isAlive()) return null;
+        lifecycleGeneration++;
+        ProcessHandleLike owned = managedProcess;
+        managedProcess = null;
+        readyState = null;
+        nextAttemptNanos = 0L;
+        retryNanos = RETRY_MIN_NANOS;
+        pressureReleaseInProgress = true;
+        pressureRetiringProcess = owned;
+        return owned;
+    }
+
+    private static void finishPressureRelease(ProcessHandleLike owned) {
+        System.out.println("[Local Qwen TTS] renderer released reason=sustained-memory-pressure");
+        try {
+            owned.destroyTree();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            while (owned.isAlive() && System.nanoTime() < deadline) {
+                try { Thread.sleep(25L); }
+                catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+        } catch (RuntimeException failure) {
+            System.err.println("[Local Qwen TTS] renderer release incomplete reason="
+                    + failure.getClass().getSimpleName());
+        } finally {
+            synchronized (LOCK) {
+                if (!owned.isAlive()) {
+                    pressureRetiringProcess = null;
+                    pressureReleaseInProgress = false;
+                    pressureClearSinceMillis = -1L;
+                    PRESSURE.observe(0, 0, System.currentTimeMillis());
+                }
+            }
+        }
     }
 
     static void supervisorTickForTests() {
-        superviseOnce();
+        // Keep the existing hardware-free lifecycle hook non-blocking. The
+        // production scheduled supervisor performs the telemetry sample on
+        // its own daemon thread; focused lifecycle tests exercise readiness
+        // without requiring OSHI/WMI access.
+        requestReady(false);
     }
 
     /** Stops only a process this manager launched; never touches an unowned listener. */
     public static void shutdown() {
         ProcessHandleLike owned;
+        ProcessHandleLike retiring;
         ScheduledFuture<?> supervisor;
         synchronized (LOCK) {
             lifecycleGeneration++;
             owned = managedProcess;
+            retiring = pressureRetiringProcess;
             supervisor = supervisorTask;
             supervisorTask = null;
             managedProcess = null;
             readyState = null;
             startInFlight = false;
             inFlightIdentity = null;
+            pressureSuspended = false;
+            pressureClearSinceMillis = -1L;
+            generationLeases = 0L;
+            pressureReleaseInProgress = false;
+            pressureRetiringProcess = null;
+            lastPressureSampleMillis = -1L;
         }
         if (supervisor != null) supervisor.cancel(false);
         if (owned != null && owned.isAlive()) owned.destroyTree();
+        if (retiring != null && retiring != owned && retiring.isAlive()) retiring.destroyTree();
     }
 
     private static boolean qwenEnabled() {
@@ -528,7 +724,14 @@ public final class KoboldLocalTtsManager {
             lifecycleGeneration++;
             inFlightIdentity = null;
             readyState = null;
+            pressureSuspended = false;
+            pressureClearSinceMillis = -1L;
+            generationLeases = 0L;
+            pressureReleaseInProgress = false;
+            pressureRetiringProcess = null;
+            lastPressureSampleMillis = -1L;
         }
+        PRESSURE.observe(0, 0, System.currentTimeMillis());
         synchronized (FILE_CACHE_LOCK) { verifiedFiles.clear(); }
         testHashReader = null;
     }
@@ -541,9 +744,16 @@ public final class KoboldLocalTtsManager {
             startInFlight = false;
             inFlightIdentity = null;
             readyState = null;
+            pressureSuspended = false;
+            pressureClearSinceMillis = -1L;
+            generationLeases = 0L;
+            pressureReleaseInProgress = false;
+            pressureRetiringProcess = null;
+            lastPressureSampleMillis = -1L;
             nextAttemptNanos = 0L;
             retryNanos = RETRY_MIN_NANOS;
         }
+        PRESSURE.observe(0, 0, System.currentTimeMillis());
     }
 
     static void clearTestConfigForTests() {
@@ -554,7 +764,14 @@ public final class KoboldLocalTtsManager {
             startInFlight = false;
             inFlightIdentity = null;
             readyState = null;
+            pressureSuspended = false;
+            pressureClearSinceMillis = -1L;
+            generationLeases = 0L;
+            pressureReleaseInProgress = false;
+            pressureRetiringProcess = null;
+            lastPressureSampleMillis = -1L;
         }
+        PRESSURE.observe(0, 0, System.currentTimeMillis());
     }
 
     static final class Config {
