@@ -628,6 +628,14 @@ public class CielController {
         clearPendingAutomaticAstronomyReport(batch);
         if (partial) {
             CielState.setAutomaticAstronomyAttemptedDate(batch.localDate().toString());
+            // A partial report is intentionally not replayed, but an in-flight
+            // weather/astronomy report must not leave ordinary phase-1 chatter
+            // parked at Long.MAX_VALUE.  Only restore the timer for the same
+            // idle generation and phase; a returned/stale callback must remain
+            // inert and must not affect the next phase or report.
+            if (isCurrentIdleReport(reportGeneration)) {
+                scheduleNextSpeakBasedOnPhase(1);
+            }
             System.out.println("Ciel Debug: Automatic astronomy report expired or was interrupted after "
                     + batch.deliveredCount() + " delivered lines; not replaying it today.");
         } else if (isCurrentIdleReport(reportGeneration)) {

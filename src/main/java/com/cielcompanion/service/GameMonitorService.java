@@ -159,7 +159,8 @@ public final class GameMonitorService {
                                               boolean gaming,
                                               String currentCategory,
                                               boolean mediaPaused) {
-        if (lobby == null || metrics == null || matchProcessPresent || speechPending || sessionLocked || gaming) {
+        if (lobby == null || metrics == null || matchProcessPresent || speechPending || sessionLocked || gaming
+                || metrics.isHardMuted()) {
             return false;
         }
         if (GameWindowClassifier.identify(metrics).isPresent()) return false;
@@ -179,15 +180,35 @@ public final class GameMonitorService {
                     || GameWindowClassifier.verifiedLeagueMatchProcessPresent()) return false;
             SystemMonitor.SystemMetrics metrics = SystemMonitor.getSystemMetrics();
             Optional<GameWindowClassifier.LeagueLobby> current = GameWindowClassifier.identifyLeagueLobby(metrics);
-            if (current.isEmpty() || !GameWindowClassifier.sameLeagueLobbyInstance(current.get(), lobby)) return false;
-            if (metrics.isPlayingMedia() || metrics.isStreaming()
-                    || HabitTrackerService.isMediaPlaybackPaused()
-                    || "Media".equalsIgnoreCase(HabitTrackerService.getCurrentCategory())
-                    || HabitTrackerService.isMediaTitle(metrics.activeWindowTitle())) return false;
-            return true;
+            return leagueLobbyPlaybackPreflight(lobby, current.orElse(null), metrics,
+                    WindowsApiService.isSessionLocked(),
+                    ShortTermMemoryService.getMemory().isInGamingSession(),
+                    GameWindowClassifier.verifiedLeagueMatchProcessPresent(),
+                    HabitTrackerService.isMediaPlaybackPaused(),
+                    HabitTrackerService.getCurrentCategory());
         } catch (RuntimeException unavailable) {
             return false;
         }
+    }
+
+    /** Package-private for focused regressions; production supplies the live guards above. */
+    static boolean leagueLobbyPlaybackPreflight(GameWindowClassifier.LeagueLobby expected,
+                                                GameWindowClassifier.LeagueLobby current,
+                                                SystemMonitor.SystemMetrics metrics,
+                                                boolean sessionLocked,
+                                                boolean gaming,
+                                                boolean matchProcessPresent,
+                                                boolean mediaPaused,
+                                                String currentCategory) {
+        if (expected == null || current == null || metrics == null
+                || !GameWindowClassifier.sameLeagueLobbyInstance(current, expected)
+                || sessionLocked || gaming || matchProcessPresent || metrics.isHardMuted()) {
+            return false;
+        }
+        if (metrics.isPlayingMedia() || metrics.isStreaming() || mediaPaused
+                || "Media".equalsIgnoreCase(currentCategory)
+                || HabitTrackerService.isMediaTitle(metrics.activeWindowTitle())) return false;
+        return true;
     }
 
     private static void startSession(Game game) {

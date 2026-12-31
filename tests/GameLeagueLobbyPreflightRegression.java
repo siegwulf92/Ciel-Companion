@@ -10,8 +10,13 @@ public class GameLeagueLobbyPreflightRegression {
             "J:\\Games\\Riot Games\\League of Legends\\LeagueClientUx.exe";
 
     private static SystemMetrics metrics(String process, String title, boolean media, boolean streaming) {
+        return metrics(process, title, media, streaming, false);
+    }
+
+    private static SystemMetrics metrics(String process, String title, boolean media,
+                                         boolean streaming, boolean hardMuted) {
         return new SystemMetrics(5, 25, 0, Long.toString(ProcessHandle.current().pid()),
-                title, process, streaming, media, false, false, false, Set.of(process));
+                title, process, streaming, media, false, false, hardMuted, Set.of(process));
     }
 
     private static LeagueLobby lobby() {
@@ -55,6 +60,9 @@ public class GameLeagueLobbyPreflightRegression {
         expectDenied(GameMonitorService.leagueLobbySpeechPreflight(lobby(), clean,
                 false, false, false, false, "Idle", true), "paused media was not denied");
         expectDenied(GameMonitorService.leagueLobbySpeechPreflight(lobby(),
+                metrics("LeagueClientUx.exe", "League of Legends", false, false, true),
+                false, false, false, false, "Idle", false), "hard mute was not denied before enqueue");
+        expectDenied(GameMonitorService.leagueLobbySpeechPreflight(lobby(),
                 metrics("LeagueClientUx.exe", "League of Legends", true, false),
                 false, false, false, false, "Idle", false), "active media was not denied");
         expect(GameWindowClassifier.isVerifiedLeagueMatchCommand("League of Legends.exe",
@@ -96,6 +104,12 @@ public class GameLeagueLobbyPreflightRegression {
                 "valid lobby claim expired too early");
         expectDenied(GameMonitorService.lobbyClaimWithinWindow(claimed, live, now + 61_000L),
                 "expired asynchronous lobby delivery remained valid");
+        expect(GameMonitorService.leagueLobbyPlaybackPreflight(live, live, clean,
+                false, false, false, false, "Idle"), "clean playback guard was denied");
+        expectDenied(GameMonitorService.leagueLobbyPlaybackPreflight(live, live,
+                metrics("LeagueClientUx.exe", "League of Legends", false, false, true),
+                false, false, false, false, "Idle"),
+                "hard mute was not denied at playback time");
         System.out.println("League lobby preflight regressions passed: exact lobby/match identity, media, speech, lock, and gaming gates fail closed.");
     }
 }
