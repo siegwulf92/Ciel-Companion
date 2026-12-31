@@ -8,6 +8,7 @@ import java.nio.file.StandardCopyOption;
 import java.time.LocalDate;
 import java.time.MonthDay;
 import java.time.ZoneId;
+import java.util.Base64;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -34,6 +35,7 @@ public final class PersonalCalendarService {
 
     private final Path file;
     private final Path deliveryFile;
+    private static final List<Stage> STAGE_PRIORITY = List.of(Stage.CURRENT, Stage.ADVANCE, Stage.FOLLOW_UP);
     private List<Entry> entries = List.of();
     private long loadedStamp = Long.MIN_VALUE;
 
@@ -58,11 +60,6 @@ public final class PersonalCalendarService {
         Entry replacement = validate(label, kind, month, day);
         synchronized (LOCK) {
             reloadIfChanged();
-            for (Entry e : entries) {
-                if (e.sameIdentity(replacement)) continue;
-                if (e.sameDate(replacement) && e.kind().equalsIgnoreCase(replacement.kind()))
-                    return Result.failure("duplicate date/kind");
-            }
             List<Entry> next = new ArrayList<>(entries);
             int byLabel = findLabel(next, replacement.label(), replacement.kind());
             if (byLabel >= 0) next.set(byLabel, replacement); else next.add(replacement);
@@ -96,10 +93,17 @@ public final class PersonalCalendarService {
         LocalDate date = now == null ? LocalDate.now(EASTERN) : now;
         synchronized (LOCK) {
             reloadIfChanged();
-            for (Entry entry : entries) {
-                int delta = daysUntil(entry.monthDay(), date);
-                Stage stage = delta == 0 ? Stage.CURRENT : (delta >= 1 && delta <= advanceDays ? Stage.ADVANCE : (delta == -1 ? Stage.FOLLOW_UP : null));
-                if (stage != null && !delivered(entry, date.getYear(), stage)) return Optional.of(new Due(entry, stage, date.getYear(), delta));
+            for (Stage wanted : STAGE_PRIORITY) {
+                for (Entry entry : entries) {
+                    int delta = daysUntil(entry.monthDay(), date);
+                    Stage stage = stageFor(delta, advanceDays);
+                    if (stage == wanted) {
+                        int occurrenceYear = date.plusDays(delta).getYear();
+                        if (!delivered(entry, occurrenceYear, stage, entries)) {
+                            return Optional.of(new Due(entry, stage, occurrenceYear, delta));
+                        }
+                    }
+                }
             }
             return Optional.empty();
         }
@@ -154,7 +158,7 @@ public final class PersonalCalendarService {
             while (f.find()) fields.put(f.group(1) != null ? f.group(1) : f.group(3), f.group(1) != null ? unescape(f.group(2)) : f.group(4));
             if (!fields.containsKey("label") && !fields.containsKey("kind")) continue;
             Entry e = validate(fields.get("label"), fields.getOrDefault("kind", "birthday"), Integer.parseInt(fields.get("month")), Integer.parseInt(fields.get("day")));
-            if (result.stream().anyMatch(x -> x.sameIdentity(e) || (x.sameDate(e) && x.kind().equalsIgnoreCase(e.kind())))) throw new IllegalArgumentException("duplicate");
+            if (result.stream().anyMatch(x -> x.sameIdentity(e))) throw new IllegalArgumentException("duplicate");
             result.add(e);
         }
         return result;
@@ -177,15 +181,43 @@ public final class PersonalCalendarService {
         if (md.equals(MonthDay.of(2, 29)) && !date.isLeapYear()) return 99;
         LocalDate d = md.atYear(date.getYear());
         int delta = (int) (d.toEpochDay() - date.toEpochDay());
-        if (delta < -1) return 99;
-        return delta;
+        int previousDelta = (int) (md.atYear(date.getYear() - 1).toEpochDay() - date.toEpochDay());
+        if (previousDelta == -1) return -1;
+        if (delta >= -1) return delta;
+        // The occurrence has passed in this calendar year. Resolve the next
+        // occurrence instead of treating a year boundary as an unrelated date;
+        // this keeps Dec 31 -> Jan 1 advance and Jan 1 -> Dec 31 follow-up
+        // deterministic without weakening strict Feb 29 handling above.
+        return (int) (md.atYear(date.getYear() + 1).toEpochDay() - date.toEpochDay());
     }
-    private boolean delivered(Entry e, int year, Stage stage) { return readDelivery().containsKey(deliveryKey(new Due(e, stage, year, 0))); }
-    private static String deliveryKey(Due d) { return d.year() + "." + d.entry().identity() + "." + d.stage().name().toLowerCase(Locale.ROOT); }
+    private static Stage stageFor(int delta, int advanceDays) {
+        return delta == 0 ? Stage.CURRENT
+                : (delta >= 1 && delta <= advanceDays ? Stage.ADVANCE : (delta == -1 ? Stage.FOLLOW_UP : null));
+    }
+
+    private boolean delivered(Entry e, int year, Stage stage, List<Entry> currentEntries) {
+        Properties delivery = readDelivery();
+        Due due = new Due(e, stage, year, 0);
+        if (delivery.containsKey(deliveryKey(due))) return true;
+        long legacyMatches = currentEntries.stream()
+                .filter(entry -> entry.legacyIdentity().equals(e.legacyIdentity()))
+                .count();
+        return legacyMatches == 1 && delivery.containsKey(legacyDeliveryKey(due));
+    }
+    private static String deliveryKey(Due d) { return d.year() + ".v2." + d.entry().identity() + "." + d.stage().name().toLowerCase(Locale.ROOT); }
+    private static String legacyDeliveryKey(Due d) { return d.year() + "." + d.entry().legacyIdentity() + "." + d.stage().name().toLowerCase(Locale.ROOT); }
     private Properties readDelivery() { Properties p = new Properties(); try { if (Files.isRegularFile(deliveryFile)) try (var in = Files.newInputStream(deliveryFile)) { p.load(in); } } catch (IOException ignored) {} return p; }
     private static void writePropertiesAtomically(Path path, Properties p) throws IOException { Files.createDirectories(path.getParent()); Path tmp = path.resolveSibling(path.getFileName()+".tmp"); try (var out = Files.newOutputStream(tmp)) { p.store(out, "Ciel local personal occasion delivery state"); } Files.move(tmp, path, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE); }
 
-    public record Entry(String label, String kind, int month, int day) { MonthDay monthDay() { return MonthDay.of(month, day); } String identity() { return kind.toLowerCase(Locale.ROOT)+":"+label.toLowerCase(Locale.ROOT).replaceAll("[^\\p{Alnum}]+", "_"); } boolean sameDate(Entry o) { return month == o.month && day == o.day; } boolean sameIdentity(Entry o) { return label.equalsIgnoreCase(o.label) && kind.equalsIgnoreCase(o.kind); } }
+    public record Entry(String label, String kind, int month, int day) {
+        MonthDay monthDay() { return MonthDay.of(month, day); }
+        String identity() {
+            String exact = kind.toLowerCase(Locale.ROOT) + "\u0000" + label.toLowerCase(Locale.ROOT);
+            return Base64.getUrlEncoder().withoutPadding().encodeToString(exact.getBytes(StandardCharsets.UTF_8));
+        }
+        String legacyIdentity() { return kind.toLowerCase(Locale.ROOT) + ":" + label.toLowerCase(Locale.ROOT).replaceAll("[^\\p{Alnum}]+", "_"); }
+        boolean sameIdentity(Entry o) { return label.equalsIgnoreCase(o.label) && kind.equalsIgnoreCase(o.kind); }
+    }
     public enum Stage { ADVANCE, CURRENT, FOLLOW_UP }
     public record Due(Entry entry, Stage stage, int year, int daysUntil) {}
     public record Result(boolean ok, boolean confirmationRequired, String reason, Entry entry) { public static Result success(Entry e) { return new Result(true,false,"ok",e); } public static Result failure(String r) { return new Result(false,false,r,null); } public static Result needsConfirmation(String r) { return new Result(false,true,r,null); } }

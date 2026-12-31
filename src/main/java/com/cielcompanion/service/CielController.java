@@ -30,8 +30,12 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -44,10 +48,12 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 
 public class CielController {
+    private static final long AUTOMATIC_ASTRONOMY_RETRY_MILLIS = 15 * 60 * 1000L;
 
     private static final Random random = new Random();
     private static final int REQUIRED_ACTIVE_TICKS_FOR_RETURN = 1;
     private static final AtomicLong idleReportGeneration = new AtomicLong();
+    private static volatile AutomaticAstronomyDeliveryBatch pendingAutomaticAstronomyBatch;
 
     private static final AppLauncherService appLauncher = new AppLauncherService();
     private static ScheduledExecutorService logoutScheduler;
@@ -461,22 +467,39 @@ public class CielController {
         }
 
         if (!CielState.hasPlayedAstronomyReport()) {
-            CielState.setHasPlayedAstronomyReport(true); 
+            LocalDate today = currentAutomaticAstronomyDate();
+            if (today != null && today.toString().equals(CielState.getAutomaticAstronomyAttemptedDate())) {
+                speakSubsequentPhase1Chatter();
+                return;
+            }
+            if (System.currentTimeMillis() < CielState.getNextAstronomyReportAttemptAt()) {
+                speakSubsequentPhase1Chatter();
+                return;
+            }
+            com.cielcompanion.astronomy.AstronomyVisibility.AutomaticReportDecision eligibility =
+                    AstronomyService.getAutomaticReportDecision();
+            if (!eligibility.eligible()) {
+                System.out.println("Ciel Debug: Deferring automatic astronomy report: " + eligibility.reason());
+                deferAutomaticAstronomyReport();
+                speakSubsequentPhase1Chatter();
+                return;
+            }
+            CielState.setNextAstronomyReportAttemptAt(0);
             final long reportGeneration = idleReportGeneration.incrementAndGet();
+            if (pendingAutomaticAstronomyBatch != null) {
+                deliverAutomaticAstronomyLine(reportGeneration);
+                return;
+            }
+
             AstronomyReport report = AstronomyService.getTodaysAstronomyReport();
-            List<String> sourceLines = new ArrayList<>(report.sequentialEvents().values());
-            sourceLines.addAll(report.reportAmbientLines());
-            HolidayService.getDailyReportAddition().ifPresent(sourceLines::add);
-            persistGeneratedIdleReport(reportGeneration, createIdleReportLines(reportGeneration, sourceLines));
-            
             try {
                 // Hold ordinary phase-1 chatter while the asynchronous weather filter runs.
                 CielState.setNextSpeakAt(Long.MAX_VALUE);
                 com.cielcompanion.ai.WeatherAwareAstronomyEngine.processReport(report,
                         finalReport -> deliverIdleReport(reportGeneration, finalReport));
             } catch (RuntimeException e) {
-                System.err.println("Ciel Warning: Weather filtering failed to start; delivering the saved report: " + e.getMessage());
-                deliverIdleReport(reportGeneration, report);
+                System.err.println("Ciel Warning: Weather filtering failed to start; deferring automatic astronomy report: " + e.getMessage());
+                deferAutomaticAstronomyReport(reportGeneration);
             }
         } else {
             speakSubsequentPhase1Chatter();
@@ -484,26 +507,194 @@ public class CielController {
     }
 
     private static void deliverIdleReport(long reportGeneration, AstronomyReport finalReport) {
-        List<String> linesToSpeak = new ArrayList<>(finalReport.sequentialEvents().values());
-        linesToSpeak.addAll(finalReport.reportAmbientLines());
-        HolidayService.getDailyReportAddition().ifPresent(linesToSpeak::add);
-
-        List<DialogueLine> reportLines = createIdleReportLines(reportGeneration, linesToSpeak);
-        persistGeneratedIdleReport(reportGeneration, reportLines);
         if (!isCurrentIdleReport(reportGeneration)) {
-            System.out.println("Ciel Debug: Saved completed idle report data without speaking it because the Master has returned.");
+            System.out.println("Ciel Debug: Discarding completed astronomy report because the Master has returned.");
             return;
         }
-        SpeechService.speakSequentially(reportLines, 1200, true, () -> {
-            if (isCurrentIdleReport(reportGeneration)) scheduleNextSpeakBasedOnPhase(1);
-        });
+        com.cielcompanion.astronomy.AstronomyVisibility.AutomaticReportDecision eligibility =
+                AstronomyService.getAutomaticReportDecision();
+        if (!eligibility.eligible()) {
+            System.out.println("Ciel Debug: Deferring filtered automatic astronomy report: " + eligibility.reason());
+            deferAutomaticAstronomyReport(reportGeneration);
+            return;
+        }
+        List<String> linesToSpeak = new ArrayList<>(finalReport.sequentialEvents().values());
+        linesToSpeak.addAll(finalReport.reportAmbientLines());
+        HolidayService.HolidayGreeting holidayClaim = HolidayService.prepareDailyReportAddition().orElse(null);
+        if (holidayClaim != null) linesToSpeak.add(holidayClaim.text());
+
+        int holidayContentIndex = holidayClaim == null ? -1 : linesToSpeak.size() - 1;
+        List<DialogueLine> reportLines = createIdleReportLines(reportGeneration, linesToSpeak,
+                holidayContentIndex, holidayClaim == null ? null : holidayClaim.speechKey());
+        Map<Integer, HolidayService.HolidayGreeting> holidayClaims = new HashMap<>();
+        if (holidayClaim != null) {
+            for (int i = 0; i < reportLines.size(); i++) {
+                if (reportLines.get(i).key().equals(holidayClaim.speechKey())) {
+                    holidayClaims.put(i, holidayClaim);
+                    break;
+                }
+            }
+            if (holidayClaims.isEmpty()) {
+                HolidayService.finishHolidayGreeting(holidayClaim, false);
+            }
+        }
+        persistGeneratedIdleReport(reportGeneration, reportLines);
+        LocalDate today = currentAutomaticAstronomyDate();
+        if (today == null) {
+            releaseHolidayClaims(holidayClaims);
+            deferAutomaticAstronomyReport(reportGeneration);
+            return;
+        }
+        pendingAutomaticAstronomyBatch = new AutomaticAstronomyDeliveryBatch(
+                reportGeneration, today, System.currentTimeMillis() + AUTOMATIC_ASTRONOMY_RETRY_MILLIS,
+                reportLines, holidayClaims);
+        deliverAutomaticAstronomyLine(reportGeneration);
     }
 
-    private static List<DialogueLine> createIdleReportLines(long generation, List<String> contentLines) {
+    private static void deliverAutomaticAstronomyLine(long reportGeneration) {
+        AutomaticAstronomyDeliveryBatch batch = pendingAutomaticAstronomyBatch;
+        LocalDate today = currentAutomaticAstronomyDate();
+        if (batch == null) return;
+        if (!isCurrentIdleReport(reportGeneration) || today == null
+                || !batch.isCurrent(reportGeneration, today, System.currentTimeMillis())) {
+            invalidateAutomaticAstronomyBatch(batch, reportGeneration);
+            return;
+        }
+        com.cielcompanion.astronomy.AstronomyVisibility.AutomaticReportDecision eligibility =
+                AstronomyService.getAutomaticReportDecision();
+        if (!eligibility.eligible() || !isAutomaticAstronomyDeliverySafe(reportGeneration)) {
+            invalidateAutomaticAstronomyBatch(batch, reportGeneration);
+            return;
+        }
+        List<DialogueLine> lines = batch.lines();
+        if (batch.complete()) {
+            clearPendingAutomaticAstronomyReport(batch);
+            CielState.setHasPlayedAstronomyReport(true);
+            scheduleNextSpeakBasedOnPhase(1);
+            return;
+        }
+        int index = batch.nextIndex();
+        DialogueLine line = lines.get(index);
+        if (!batch.beginSpeech(index)) return;
+        try {
+            SpeechService.speakPreformattedWithResult(line.text(), line.key(), false, false, spoken -> {
+                if (spoken) {
+                    batch.holidayClaimAt(index).ifPresent(claim -> HolidayService.finishHolidayGreeting(claim, true));
+                }
+                batch.completeSpeech(index);
+                if (pendingAutomaticAstronomyBatch != batch) {
+                    if (!spoken) releaseHolidayClaims(batch);
+                    return;
+                }
+            LocalDate callbackDate = currentAutomaticAstronomyDate();
+            if (!isCurrentIdleReport(reportGeneration) || callbackDate == null
+                    || !batch.isCurrent(reportGeneration, callbackDate, System.currentTimeMillis())) {
+                invalidateAutomaticAstronomyBatch(batch, reportGeneration);
+                return;
+            }
+            if (!spoken) {
+                invalidateAutomaticAstronomyBatch(batch, reportGeneration);
+                return;
+            }
+            if (!isAutomaticAstronomyDeliverySafe(reportGeneration)
+                    || !AstronomyService.getAutomaticReportDecision().eligible()) {
+                // The line did complete, but the report is no longer safe to
+                // continue. Count it as partial and never replay it today.
+                batch.recordResult(true);
+                invalidateAutomaticAstronomyBatch(batch, reportGeneration);
+                return;
+            }
+            if (batch.recordResult(spoken)) {
+                clearPendingAutomaticAstronomyReport(batch);
+                CielState.setHasPlayedAstronomyReport(true);
+                scheduleNextSpeakBasedOnPhase(1);
+                return;
+            }
+            CompletableFuture.delayedExecutor(1200, TimeUnit.MILLISECONDS).execute(
+                    () -> deliverAutomaticAstronomyLine(reportGeneration));
+            });
+        } catch (RuntimeException enqueueFailure) {
+            batch.completeSpeech(index);
+            invalidateAutomaticAstronomyBatch(batch, reportGeneration);
+            throw enqueueFailure;
+        }
+    }
+
+    private static void invalidateAutomaticAstronomyBatch(AutomaticAstronomyDeliveryBatch batch,
+                                                          long reportGeneration) {
+        if (pendingAutomaticAstronomyBatch != batch) return;
+        boolean partial = batch.deliveredCount() > 0;
+        releaseHolidayClaims(batch);
+        clearPendingAutomaticAstronomyReport(batch);
+        if (partial) {
+            CielState.setAutomaticAstronomyAttemptedDate(batch.localDate().toString());
+            // A partial report is intentionally not replayed, but an in-flight
+            // weather/astronomy report must not leave ordinary phase-1 chatter
+            // parked at Long.MAX_VALUE.  Only restore the timer for the same
+            // idle generation and phase; a returned/stale callback must remain
+            // inert and must not affect the next phase or report.
+            if (isCurrentIdleReport(reportGeneration)) {
+                scheduleNextSpeakBasedOnPhase(1);
+            }
+            System.out.println("Ciel Debug: Automatic astronomy report expired or was interrupted after "
+                    + batch.deliveredCount() + " delivered lines; not replaying it today.");
+        } else if (isCurrentIdleReport(reportGeneration)) {
+            deferAutomaticAstronomyReport(reportGeneration);
+        }
+    }
+
+    private static void releaseHolidayClaims(AutomaticAstronomyDeliveryBatch batch) {
+        batch.releasableHolidayClaims().values()
+                .forEach(claim -> HolidayService.finishHolidayGreeting(claim, false));
+    }
+
+    private static void releaseHolidayClaims(Map<Integer, HolidayService.HolidayGreeting> claims) {
+        claims.values().forEach(claim -> HolidayService.finishHolidayGreeting(claim, false));
+    }
+
+    private static boolean isAutomaticAstronomyDeliverySafe(long reportGeneration) {
+        if (!isCurrentIdleReport(reportGeneration) || WindowsApiService.isSessionLocked()) return false;
+        ShortTermMemory memory = ShortTermMemoryService.getMemory();
+        String category = HabitTrackerService.getCurrentCategory();
+        SystemMetrics metrics = SystemMonitor.getSystemMetrics();
+        return AutomaticAstronomyDeliveryState.safeToContinue(
+                true,
+                WindowsApiService.isSessionLocked(),
+                memory.isInGamingSession() || "Gaming".equalsIgnoreCase(category),
+                metrics.isPlayingMedia() || "Media".equalsIgnoreCase(category),
+                metrics.isStreaming(), metrics.isHardMuted(), SpeechService.hasPendingSpeechWork());
+    }
+
+    private static void clearPendingAutomaticAstronomyReport(AutomaticAstronomyDeliveryBatch batch) {
+        if (pendingAutomaticAstronomyBatch == batch) pendingAutomaticAstronomyBatch = null;
+    }
+
+    private static LocalDate currentAutomaticAstronomyDate() {
+        try {
+            return LocalDate.now(ZoneId.of(LocationService.getTimezone()));
+        } catch (RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    private static void deferAutomaticAstronomyReport() {
+        deferAutomaticAstronomyReport(-1L);
+    }
+
+    private static void deferAutomaticAstronomyReport(long reportGeneration) {
+        if (reportGeneration >= 0 && !isCurrentIdleReport(reportGeneration)) return;
+        CielState.setNextAstronomyReportAttemptAt(System.currentTimeMillis() + AUTOMATIC_ASTRONOMY_RETRY_MILLIS);
+        scheduleNextSpeakBasedOnPhase(1);
+    }
+
+    private static List<DialogueLine> createIdleReportLines(long generation, List<String> contentLines,
+                                                             int holidayContentIndex, String holidaySpeechKey) {
         List<DialogueLine> reportLines = new ArrayList<>();
         LineManager.getDailyReportIntroLine().ifPresent(reportLines::add);
         for (int i = 0; i < contentLines.size(); i++) {
-            reportLines.add(new DialogueLine("idle_report." + generation + "." + i, contentLines.get(i)));
+            String key = i == holidayContentIndex && holidaySpeechKey != null
+                    ? holidaySpeechKey : "idle_report." + generation + "." + i;
+            reportLines.add(new DialogueLine(key, contentLines.get(i)));
         }
         if (contentLines.isEmpty()) {
             reportLines.add(new DialogueLine("idle_report.none", "スキャニング コンプリート。トゥデイ、レポートブル イベント ワズ ディテクテッド。"));

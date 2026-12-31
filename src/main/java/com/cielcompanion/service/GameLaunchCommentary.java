@@ -7,6 +7,10 @@ import java.util.List;
 final class GameLaunchCommentary {
     private GameLaunchCommentary() {}
 
+    static boolean shouldAnnounceLaunch(String name) {
+        return !"League of Legends".equals(name) && !"Heroes of Newerth".equals(name);
+    }
+
     static String grounding(String name) {
         return switch (name) {
             case "Kingdom Hearts Final Mix" -> "Grounded premise: Sora wields the Keyblade and faces the Heartless while visiting different worlds.";

@@ -18,6 +18,14 @@ public final class GameMonitorService {
     private static long gameLostTimestamp;
     private static final long GRACE_PERIOD_MS = 30_000;
     private static final long LAUNCH_COMMENTARY_WINDOW_MS = 90_000;
+    private static final long LEAGUE_LOBBY_COMMENTARY_WINDOW_MS = 60_000;
+    private static final String LEAGUE_LOBBY_LINE =
+            "[Friendly] Master, League of Legends is ready when you are.";
+    private static volatile LeagueLobbyAnnouncement leagueLobbyAnnouncement;
+
+    record LeagueLobbyAnnouncement(GameWindowClassifier.LeagueLobby lobby,
+                                   long firstObservedAt, boolean attempted, boolean delivered,
+                                   boolean expired) {}
 
     private GameMonitorService() {}
 
@@ -34,6 +42,7 @@ public final class GameMonitorService {
             Optional<Game> foreground = GameWindowClassifier.identify(metrics);
             Game tracked = activeGame;
             if (foreground.isPresent()) {
+                leagueLobbyAnnouncement = invalidateLobbyAnnouncement(leagueLobbyAnnouncement);
                 Game game = foreground.get();
                 if (tracked == null || tracked.pid() != game.pid()) startSession(game);
                 else {
@@ -42,7 +51,10 @@ public final class GameMonitorService {
                 }
                 return;
             }
-            if (tracked == null) return;
+            if (tracked == null) {
+                observeLeagueLobby(metrics);
+                return;
+            }
             if (ProcessHandle.of(tracked.pid()).map(ProcessHandle::isAlive).orElse(false)) {
                 gameLostTimestamp = 0; // Alt-tab or a transient launcher does not end the game.
                 return;
@@ -56,6 +68,147 @@ public final class GameMonitorService {
         } catch (Exception error) {
             System.err.println("[Game Session] Poll failed: " + error.getClass().getSimpleName() + ": " + error.getMessage());
         }
+    }
+
+    private static void observeLeagueLobby(SystemMonitor.SystemMetrics metrics) {
+        Optional<GameWindowClassifier.LeagueLobby> observed = GameWindowClassifier.identifyLeagueLobby(metrics);
+        if (observed.isEmpty()) {
+            if (leagueLobbyAnnouncement != null
+                    && !GameWindowClassifier.isLeagueLobbyProcessAlive(leagueLobbyAnnouncement.lobby())) {
+                leagueLobbyAnnouncement = null;
+            }
+            return;
+        }
+
+        GameWindowClassifier.LeagueLobby lobby = observed.get();
+        long now = System.currentTimeMillis();
+        LeagueLobbyAnnouncement state = reconcileLobbyState(leagueLobbyAnnouncement, observed, false, now);
+        leagueLobbyAnnouncement = state;
+        if (state == null) return;
+        if (state.attempted() || state.expired()) return;
+        if (now - state.firstObservedAt() > LEAGUE_LOBBY_COMMENTARY_WINDOW_MS) {
+            leagueLobbyAnnouncement = new LeagueLobbyAnnouncement(lobby, state.firstObservedAt(),
+                    false, false, true);
+            return;
+        }
+        if (GameWindowClassifier.verifiedLeagueMatchProcessPresent()) {
+            leagueLobbyAnnouncement = invalidateLobbyAnnouncement(state);
+            return;
+        }
+        if (!leagueLobbySpeechPreflight(lobby, metrics,
+                GameWindowClassifier.verifiedLeagueMatchProcessPresent(),
+                SpeechService.hasPendingSpeechWork(), WindowsApiService.isSessionLocked(),
+                ShortTermMemoryService.getMemory().isInGamingSession(),
+                HabitTrackerService.getCurrentCategory(), HabitTrackerService.isMediaPlaybackPaused())) {
+            return;
+        }
+
+        // Claim before enqueue so a slow queue/provider cannot create a second
+        // line on the next ten-second poll. Delivery is recorded only in the
+        // completion callback, and the callback remains fail-closed.
+        leagueLobbyAnnouncement = new LeagueLobbyAnnouncement(lobby, state.firstObservedAt(),
+                true, false, false);
+        SpeechService.speakGameLaunch(LEAGUE_LOBBY_LINE,
+                () -> isCurrentLeagueLobby(lobby), spoken -> {
+                    LeagueLobbyAnnouncement current = leagueLobbyAnnouncement;
+                    if (current != null && GameWindowClassifier.sameLeagueLobbyInstance(current.lobby(), lobby)) {
+                        leagueLobbyAnnouncement = new LeagueLobbyAnnouncement(lobby, current.firstObservedAt(),
+                                true, spoken, current.expired());
+                    }
+                    System.out.println("[Game Session] League pre-match commentary "
+                            + (spoken ? "delivered" : "did not play") + ".");
+                });
+        System.out.println("[Game Session] League pre-match commentary queued for verified foreground lobby.");
+    }
+
+    static LeagueLobbyAnnouncement reconcileLobbyState(LeagueLobbyAnnouncement state,
+                                                       Optional<GameWindowClassifier.LeagueLobby> observed,
+                                                       boolean actualGameForeground, long now) {
+        if (actualGameForeground && state != null) return invalidateLobbyAnnouncement(state);
+        if (observed.isPresent()) {
+            GameWindowClassifier.LeagueLobby lobby = observed.get();
+            if (state == null || !GameWindowClassifier.sameLeagueLobbyInstance(state.lobby(), lobby)) {
+                return new LeagueLobbyAnnouncement(lobby, now, false, false, false);
+            }
+            return state;
+        }
+        if (state != null && !GameWindowClassifier.isLeagueLobbyProcessAlive(state.lobby())) return null;
+        return state;
+    }
+
+    private static LeagueLobbyAnnouncement invalidateLobbyAnnouncement(LeagueLobbyAnnouncement state) {
+        if (state == null) return null;
+        return new LeagueLobbyAnnouncement(state.lobby(), state.firstObservedAt(), true,
+                state.delivered(), true);
+    }
+
+    static boolean lobbyClaimWithinWindow(LeagueLobbyAnnouncement claim,
+                                          GameWindowClassifier.LeagueLobby lobby, long now) {
+        return claim != null && claim.attempted() && !claim.expired()
+                && GameWindowClassifier.sameLeagueLobbyInstance(claim.lobby(), lobby)
+                && now >= claim.firstObservedAt()
+                && now - claim.firstObservedAt() <= LEAGUE_LOBBY_COMMENTARY_WINDOW_MS;
+    }
+
+    /** Package-private for focused regressions; production supplies live guards below. */
+    static boolean leagueLobbySpeechPreflight(GameWindowClassifier.LeagueLobby lobby,
+                                              SystemMonitor.SystemMetrics metrics,
+                                              boolean matchProcessPresent,
+                                              boolean speechPending,
+                                              boolean sessionLocked,
+                                              boolean gaming,
+                                              String currentCategory,
+                                              boolean mediaPaused) {
+        if (lobby == null || metrics == null || matchProcessPresent || speechPending || sessionLocked || gaming
+                || metrics.isHardMuted()) {
+            return false;
+        }
+        if (GameWindowClassifier.identify(metrics).isPresent()) return false;
+        if (metrics.isPlayingMedia() || metrics.isStreaming() || mediaPaused) return false;
+        if ("Media".equalsIgnoreCase(currentCategory) || "Gaming".equalsIgnoreCase(currentCategory)
+                || HabitTrackerService.isMediaTitle(metrics.activeWindowTitle())) return false;
+        return true;
+    }
+
+    private static boolean isCurrentLeagueLobby(GameWindowClassifier.LeagueLobby lobby) {
+        try {
+            LeagueLobbyAnnouncement claim = leagueLobbyAnnouncement;
+            long now = System.currentTimeMillis();
+            if (!lobbyClaimWithinWindow(claim, lobby, now)) return false;
+            if (WindowsApiService.isSessionLocked()
+                    || ShortTermMemoryService.getMemory().isInGamingSession()
+                    || GameWindowClassifier.verifiedLeagueMatchProcessPresent()) return false;
+            SystemMonitor.SystemMetrics metrics = SystemMonitor.getSystemMetrics();
+            Optional<GameWindowClassifier.LeagueLobby> current = GameWindowClassifier.identifyLeagueLobby(metrics);
+            return leagueLobbyPlaybackPreflight(lobby, current.orElse(null), metrics,
+                    WindowsApiService.isSessionLocked(),
+                    ShortTermMemoryService.getMemory().isInGamingSession(),
+                    GameWindowClassifier.verifiedLeagueMatchProcessPresent(),
+                    HabitTrackerService.isMediaPlaybackPaused(),
+                    HabitTrackerService.getCurrentCategory());
+        } catch (RuntimeException unavailable) {
+            return false;
+        }
+    }
+
+    /** Package-private for focused regressions; production supplies the live guards above. */
+    static boolean leagueLobbyPlaybackPreflight(GameWindowClassifier.LeagueLobby expected,
+                                                GameWindowClassifier.LeagueLobby current,
+                                                SystemMonitor.SystemMetrics metrics,
+                                                boolean sessionLocked,
+                                                boolean gaming,
+                                                boolean matchProcessPresent,
+                                                boolean mediaPaused,
+                                                String currentCategory) {
+        if (expected == null || current == null || metrics == null
+                || !GameWindowClassifier.sameLeagueLobbyInstance(current, expected)
+                || sessionLocked || gaming || matchProcessPresent || metrics.isHardMuted()) {
+            return false;
+        }
+        if (metrics.isPlayingMedia() || metrics.isStreaming() || mediaPaused
+                || "Media".equalsIgnoreCase(currentCategory)
+                || HabitTrackerService.isMediaTitle(metrics.activeWindowTitle())) return false;
+        return true;
     }
 
     private static void startSession(Game game) {
@@ -78,6 +231,11 @@ public final class GameMonitorService {
                 + ", process=" + game.process() + ", title/window verified).");
 
         GameProgress.Context history = GameProgress.begin(game.displayName(), sessionStartTime);
+
+        if (!GameLaunchCommentary.shouldAnnounceLaunch(game.displayName())) {
+            System.out.println("[Game Session] Launch commentary suppressed for this game by owner preference.");
+            return;
+        }
 
         long launchTime = sessionStartTime;
         if (!GameProgress.mayAnnounceLaunch(game.displayName(), game.pid(), launchTime)) {
