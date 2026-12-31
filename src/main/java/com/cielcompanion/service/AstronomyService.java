@@ -133,6 +133,60 @@ public class AstronomyService {
     }
 
     /**
+     * Eligibility for the automatic idle report only. Explicit astronomy
+     * commands continue to use the full report API without this gate.
+     */
+    public static AstronomyVisibility.AutomaticReportDecision getAutomaticReportDecision() {
+        ZoneId zone;
+        try {
+            zone = ZoneId.of(LocationService.getTimezone());
+        } catch (RuntimeException e) {
+            return AstronomyVisibility.evaluateAutomaticReport(
+                    null, null, null, false, false, false, -1, Double.NaN, 30);
+        }
+
+        ZonedDateTime now = ZonedDateTime.now(zone);
+        LocalTime sunrise = null;
+        LocalTime sunset = null;
+        if (todaysApiData != null && todaysApiData.sunMoonTimes != null) {
+            sunrise = parseSolarTime(todaysApiData.sunMoonTimes.get("sunrise"));
+            sunset = parseSolarTime(todaysApiData.sunMoonTimes.get("sunset"));
+        }
+
+        // Do not fetch weather while the authoritative solar window already
+        // proves daylight or twilight; this remains a quiet scheduler gate.
+        AstronomyVisibility.SolarWindow solar = AstronomyVisibility.evaluate(now, sunrise, sunset);
+        if (solar == null || solar.daylight() || solar.twilight()) {
+            return AstronomyVisibility.evaluateAutomaticReport(
+                    now, sunrise, sunset, false, false, false, -1, Double.NaN, 30);
+        }
+
+        WeatherService.SkyConditions sky = WeatherService.getCurrentSkyConditions();
+        long nowEpoch = now.toEpochSecond();
+        boolean fresh = sky != null && nowEpoch >= sky.fetchedAtEpochSeconds()
+                && nowEpoch - sky.fetchedAtEpochSeconds() <= 900;
+        return AstronomyVisibility.evaluateAutomaticReport(
+                now, sunrise, sunset, sky != null, fresh,
+                sky != null && sky.daytime(),
+                sky == null ? -1 : sky.cloudCoverPercent(),
+                sky == null ? Double.NaN : sky.visibilityKm(),
+                Integer.getInteger("ciel.astronomy.maxClearCloudPercent", 30));
+    }
+
+    private static LocalTime parseSolarTime(String value) {
+        if (value == null || value.isBlank()) return null;
+        try {
+            DateTimeFormatter formatter = value.contains("AM") || value.contains("PM")
+                    ? DateTimeFormatter.ofPattern("h:mm a")
+                    : (value.length() == 5 ? DateTimeFormatter.ofPattern("HH:mm")
+                    : DateTimeFormatter.ofPattern("HH:mm:ss"));
+            return LocalTime.parse(value.toUpperCase(Locale.ROOT), formatter);
+        } catch (RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    /**
      * CRITICAL FIX: Calculates if the sun is physically below the horizon.
      * This absolutely prevents the AI from reporting visible constellations or planets
      * in the middle of the afternoon.

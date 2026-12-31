@@ -33,6 +33,8 @@ public class CielState {
 
     // --- Astronomy State ---
     private static boolean hasPlayedAstronomyReport = false;
+    private static long nextAstronomyReportAttemptAt = 0;
+    private static String automaticAstronomyAttemptedDate = "";
     private static boolean needsAstronomyApiFetch = true;
     private static int astronomyFetchAttempts = 0;
 
@@ -83,6 +85,8 @@ public class CielState {
     public static String getLastLoggedStatusString() { return lastLoggedStatusString; }
     public static Optional<CielGui> getCielGui() { return Optional.ofNullable(cielGui); }
     public static boolean hasPlayedAstronomyReport() { return hasPlayedAstronomyReport; }
+    public static long getNextAstronomyReportAttemptAt() { return nextAstronomyReportAttemptAt; }
+    public static String getAutomaticAstronomyAttemptedDate() { return automaticAstronomyAttemptedDate; }
     public static boolean needsAstronomyApiFetch() { return needsAstronomyApiFetch; }
     public static int getAstronomyFetchAttempts() { return astronomyFetchAttempts; }
     public static Optional<EmotionManager> getEmotionManager() { return Optional.ofNullable(emotionManager); }
@@ -109,6 +113,10 @@ public class CielState {
     public static void setLastLoggedStatusString(String status) { lastLoggedStatusString = status; }
     public static void setCielGui(CielGui gui) { cielGui = gui; }
     public static void setHasPlayedAstronomyReport(boolean hasPlayed) { hasPlayedAstronomyReport = hasPlayed; }
+    public static void setNextAstronomyReportAttemptAt(long timestamp) { nextAstronomyReportAttemptAt = timestamp; }
+    public static void setAutomaticAstronomyAttemptedDate(String date) {
+        automaticAstronomyAttemptedDate = date == null ? "" : date;
+    }
     public static void setNeedsAstronomyApiFetch(boolean needsFetch) { needsAstronomyApiFetch = needsFetch; }
     public static void incrementAstronomyFetchAttempts() { astronomyFetchAttempts++; }
     public static void resetAstronomyFetchAttempts() { astronomyFetchAttempts = 0; }

@@ -6,13 +6,16 @@ import java.time.Month;
 import java.time.ZoneId;
 import java.time.temporal.TemporalAdjusters;
 import java.nio.charset.StandardCharsets;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 
 import com.cielcompanion.util.ProjectPaths;
 import com.cielcompanion.service.LineManager.DialogueLine;
@@ -30,9 +33,19 @@ public class HolidayService {
             "Thanksgiving", "Christmas", "New Year's Eve", "Valentine's Day", "Mother's Day", "Father's Day");
     private static String deliveredGreetingKey = "";
     private static String inFlightGreetingKey = "";
+    private static long inFlightReservationId;
+    private static final Set<String> deliveredGreetingKeys = new HashSet<>();
     private static boolean stateLoaded;
+    private static boolean newYearStatePresent;
+    private static int newYearWatermarkYear = -1;
+    private static int newYearDeliveredYear = -1;
+    private static boolean persistencePending;
+    private static int persistenceAttempts;
+    private static long nextReservationId;
+    private static final int MAX_PERSISTENCE_ATTEMPTS = 3;
 
-    public record HolidayGreeting(String key, String speechKey, String text, boolean dynamic) { }
+    public record HolidayGreeting(String key, String speechKey, String text, boolean dynamic,
+                                  boolean newYear, int newYearYear, long reservationId) { }
 
     /**
      * Checks for holidays today or tomorrow and returns a conversational warning for Ciel to speak.
@@ -48,21 +61,76 @@ public class HolidayService {
      * tick, while a confirmed delivery survives restart.
      */
     public static Optional<HolidayGreeting> prepareHolidayGreeting() {
-        return reserveCandidate(currentCandidate());
+        return reserveCandidates(candidatesFor(LocalDate.now(configuredZone()), Settings.areHolidayNotificationsEnabled(),
+                Settings.isHolidayNotifyTodayEnabled(), Settings.isHolidayNotifyTomorrowEnabled()));
+    }
+
+    /**
+     * Reserves the same today/tomorrow holiday candidate used by an idle report.
+     * The returned receipt must be completed from the report line's actual
+     * speech callback; assembling the report is not delivery.
+     */
+    public static Optional<HolidayGreeting> prepareDailyReportAddition() {
+        if (!Settings.areHolidayNotificationsEnabled() || !Settings.isHolidayIncludedInIdleReport()) {
+            return Optional.empty();
+        }
+        return prepareDailyReportAddition(LocalDate.now(configuredZone()),
+                Settings.isHolidayNotifyTodayEnabled(), Settings.isHolidayNotifyTomorrowEnabled());
+    }
+
+    static Optional<HolidayGreeting> prepareDailyReportAdditionForTests(LocalDate today,
+                                                                          boolean notifyToday,
+                                                                          boolean notifyTomorrow) {
+        return prepareDailyReportAddition(today, notifyToday, notifyTomorrow);
+    }
+
+    private static Optional<HolidayGreeting> prepareDailyReportAddition(LocalDate today,
+                                                                          boolean notifyToday,
+                                                                          boolean notifyTomorrow) {
+        Optional<HolidayCandidate> candidate = candidatesFor(today, true, notifyToday, notifyTomorrow).stream()
+                .filter(item -> item.newYear() || item.key().endsWith(":today") || item.key().endsWith(":tomorrow"))
+                .findFirst();
+        return reserveCandidate(candidate);
     }
 
     static Optional<HolidayGreeting> prepareCandidateForTests(String key, String text) {
-        return reserveCandidate(Optional.of(new HolidayCandidate(key, "holiday_notice.test", text, true)));
+        return reserveCandidate(Optional.of(new HolidayCandidate(key, "holiday_notice.test", text, true, false, -1)));
+    }
+
+    static Optional<HolidayGreeting> prepareNewYearForTests(LocalDate today) {
+        return prepareHolidayGreetingForTests(today, true, true);
+    }
+
+    static Optional<HolidayGreeting> prepareHolidayGreetingForTests(LocalDate today,
+                                                                     boolean notifyToday,
+                                                                     boolean notifyTomorrow) {
+        return reserveCandidates(candidatesFor(today, true, notifyToday, notifyTomorrow));
+    }
+
+    static Optional<HolidayGreeting> prepareCandidateForTests(LocalDate today,
+                                                               boolean todayEnabled,
+                                                               boolean tomorrowEnabled) {
+        return reserveCandidates(currentCandidates(today, todayEnabled, tomorrowEnabled));
     }
 
     private static Optional<HolidayGreeting> reserveCandidate(Optional<HolidayCandidate> candidate) {
-        if (candidate.isEmpty()) return Optional.empty();
+        return reserveCandidates(candidate.map(List::of).orElseGet(List::of));
+    }
+
+    private static Optional<HolidayGreeting> reserveCandidates(List<HolidayCandidate> candidates) {
         synchronized (GREETING_LOCK) {
             loadStateLocked();
-            String key = candidate.get().key();
-            if (key.equals(deliveredGreetingKey) || key.equals(inFlightGreetingKey)) return Optional.empty();
-            inFlightGreetingKey = key;
-            return Optional.of(new HolidayGreeting(key, candidate.get().speechKey(), candidate.get().text(), candidate.get().dynamic()));
+            retryPendingPersistenceLocked();
+            if (!inFlightGreetingKey.isBlank()) return Optional.empty();
+            for (HolidayCandidate candidate : candidates) {
+                String key = candidate.key();
+                if (deliveredGreetingKeys.contains(key) || key.equals(inFlightGreetingKey)) continue;
+                inFlightGreetingKey = key;
+                inFlightReservationId = ++nextReservationId;
+                return Optional.of(new HolidayGreeting(key, candidate.speechKey(), candidate.text(), candidate.dynamic(),
+                        candidate.newYear(), candidate.newYearYear(), inFlightReservationId));
+            }
+            return Optional.empty();
         }
     }
 
@@ -70,11 +138,26 @@ public class HolidayService {
         if (greeting == null) return;
         synchronized (GREETING_LOCK) {
             loadStateLocked();
-            if (!greeting.key().equals(inFlightGreetingKey)) return;
+            if (!greeting.key().equals(inFlightGreetingKey)
+                    || greeting.reservationId() != inFlightReservationId) return;
             inFlightGreetingKey = "";
+            inFlightReservationId = 0;
             if (delivered) {
                 deliveredGreetingKey = greeting.key();
-                persistStateLocked();
+                deliveredGreetingKeys.add(greeting.key());
+                if (greeting.newYear()) {
+                    newYearStatePresent = true;
+                    newYearWatermarkYear = greeting.newYearYear();
+                    newYearDeliveredYear = greeting.newYearYear();
+                }
+                if (!persistStateLocked()) {
+                    persistencePending = true;
+                    persistenceAttempts = 1;
+                    System.err.println("[Holiday] delivery receipt persistence deferred; no repeat in this runtime");
+                } else {
+                    persistencePending = false;
+                    persistenceAttempts = 0;
+                }
             }
         }
     }
@@ -86,8 +169,13 @@ public class HolidayService {
 
     /** Literal, date-independent holiday variants for the Shuna fixed cache. */
     static List<DialogueLine> fixedHolidayLines() {
+        return fixedHolidayLines(LocalDate.now(configuredZone()));
+    }
+
+    static List<DialogueLine> fixedHolidayLinesForTests(LocalDate today) { return fixedHolidayLines(today); }
+
+    private static List<DialogueLine> fixedHolidayLines(LocalDate today) {
         List<String> ordered = new ArrayList<>();
-        LocalDate today = LocalDate.now(configuredZone());
         LocalDate tomorrow = today.plusDays(1);
         String todayHoliday = checkDate(today);
         String tomorrowHoliday = checkDate(tomorrow);
@@ -101,6 +189,8 @@ public class HolidayService {
             result.add(new DialogueLine(prefix + ".today", "[Observing] " + holidayMessage(holiday, true)));
             result.add(new DialogueLine(prefix + ".tomorrow", "[Observing] " + holidayMessage(holiday, false)));
         }
+        result.add(new DialogueLine("holiday_notice.new_year.greeting",
+                "Happy New Year, Master. I hope this year begins gently and leaves room for one promising intention."));
         return List.copyOf(result);
     }
 
@@ -115,67 +205,225 @@ public class HolidayService {
     static void resetDeliveryStateForTests() {
         synchronized (GREETING_LOCK) {
             deliveredGreetingKey = "";
+            deliveredGreetingKeys.clear();
             inFlightGreetingKey = "";
+            inFlightReservationId = 0;
+            nextReservationId = 0;
             stateLoaded = false;
+            newYearStatePresent = false;
+            newYearWatermarkYear = -1;
+            newYearDeliveredYear = -1;
+            persistencePending = false;
+            persistenceAttempts = 0;
         }
     }
 
-    private record HolidayCandidate(String key, String speechKey, String text, boolean dynamic) { }
+    private record HolidayCandidate(String key, String speechKey, String text, boolean dynamic,
+                                    boolean newYear, int newYearYear) { }
+
+    private static List<HolidayCandidate> candidatesFor(LocalDate today, boolean notificationsEnabled,
+                                                        boolean notifyToday, boolean notifyTomorrow) {
+        if (!notificationsEnabled) return List.of();
+        synchronized (GREETING_LOCK) {
+            loadStateLocked();
+            List<HolidayCandidate> candidates = new ArrayList<>();
+            retryPendingPersistenceLocked();
+            if (notifyToday) newYearCandidateLocked(today).ifPresent(candidates::add);
+            candidates.addAll(currentCandidates(today, notifyToday, notifyTomorrow));
+            return List.copyOf(candidates);
+        }
+    }
+
+    private static Optional<HolidayCandidate> newYearCandidateLocked(LocalDate today) {
+        if (!isNewYearDay(today) && !newYearStatePresent) {
+            if (today.getYear() > 0) {
+                int previousWatermark = newYearWatermarkYear;
+                newYearStatePresent = true;
+                newYearWatermarkYear = today.getYear();
+                newYearDeliveredYear = -1;
+                if (!persistStateLocked()) {
+                    newYearStatePresent = false;
+                    newYearWatermarkYear = previousWatermark;
+                }
+            }
+            return Optional.empty();
+        }
+        if (isNewYearDay(today) && customHolidayFor(today) != null) {
+            if (!newYearStatePresent || today.getYear() > newYearWatermarkYear) {
+                boolean previousPresent = newYearStatePresent;
+                int previousWatermark = newYearWatermarkYear;
+                int previousDeliveredYear = newYearDeliveredYear;
+                newYearStatePresent = true;
+                newYearWatermarkYear = today.getYear();
+                newYearDeliveredYear = -1;
+                if (!persistStateLocked()) {
+                    newYearStatePresent = previousPresent;
+                    newYearWatermarkYear = previousWatermark;
+                    newYearDeliveredYear = previousDeliveredYear;
+                }
+            }
+            return Optional.empty();
+        }
+        if (newYearStatePresent && today.getYear() <= newYearWatermarkYear) return Optional.empty();
+        int missedYears = newYearStatePresent
+                ? Math.max(0, today.getYear() - newYearWatermarkYear - 1) : 0;
+        int year = today.getYear();
+        String text = missedYears == 0
+                ? "Happy New Year, Master. I hope this year begins gently and leaves room for one promising intention."
+                : "Happy New Year, Master. I missed " + missedYears
+                + " New Year's greeting" + (missedYears == 1 ? "" : "s")
+                + " while you were away; I am glad to welcome you into this one.";
+        boolean cached = missedYears == 0;
+        return Optional.of(new HolidayCandidate("new-year:" + year, "holiday_notice.new_year.greeting",
+                text, !cached, true, year));
+    }
+
+    private static boolean isNewYearDay(LocalDate date) {
+        return date.getMonthValue() == 1 && date.getDayOfMonth() == 1;
+    }
 
     private static Optional<HolidayCandidate> currentCandidate() {
-        if (!Settings.areHolidayNotificationsEnabled()) return Optional.empty();
-        LocalDate today = LocalDate.now(configuredZone());
-        LocalDate tomorrow = today.plusDays(1);
-        String holiday = null;
-        LocalDate noticeDate = null;
-        String relation = null;
-        if (Settings.isHolidayNotifyTodayEnabled()) {
-            holiday = checkDate(today);
-            if (holiday != null) { noticeDate = today; relation = "today"; }
-        }
-        if (holiday == null && Settings.isHolidayNotifyTomorrowEnabled()) {
-            holiday = checkDate(tomorrow);
-            if (holiday != null) { noticeDate = tomorrow; relation = "tomorrow"; }
-        }
-        if (holiday == null) {
-            String yesterdayHoliday = checkDate(today.minusDays(1));
-            if (POST_EVENT_HOLIDAYS.contains(yesterdayHoliday)) {
-                holiday = yesterdayHoliday;
-                noticeDate = today.minusDays(1);
-                relation = "after";
+        for (HolidayCandidate candidate : candidatesFor(LocalDate.now(configuredZone()), Settings.areHolidayNotificationsEnabled(),
+                Settings.isHolidayNotifyTodayEnabled(), Settings.isHolidayNotifyTomorrowEnabled())) {
+            synchronized (GREETING_LOCK) {
+                loadStateLocked();
+                if (!deliveredGreetingKeys.contains(candidate.key())
+                        && !candidate.key().equals(inFlightGreetingKey)) return Optional.of(candidate);
             }
         }
-        if (holiday == null || noticeDate == null) return Optional.empty();
+        return Optional.empty();
+    }
+
+    private static List<HolidayCandidate> currentCandidates() {
+        if (!Settings.areHolidayNotificationsEnabled()) return List.of();
+        return currentCandidates(LocalDate.now(configuredZone()),
+                Settings.isHolidayNotifyTodayEnabled(), Settings.isHolidayNotifyTomorrowEnabled());
+    }
+
+    private static List<HolidayCandidate> currentCandidates(LocalDate today,
+                                                             boolean notifyToday,
+                                                             boolean notifyTomorrow) {
+        List<HolidayCandidate> candidates = new ArrayList<>();
+        LocalDate tomorrow = today.plusDays(1);
+        if (notifyToday) {
+            String holiday = checkDate(today);
+            if (holiday != null && !("New Year's Day".equals(holiday) && isNewYearDay(today))) {
+                candidates.add(candidate(holiday, today, "today", today));
+            }
+        }
+        if (notifyTomorrow) {
+            String holiday = checkDate(tomorrow);
+            if (holiday != null) candidates.add(candidate(holiday, tomorrow, "tomorrow", today));
+        }
+        String yesterdayHoliday = checkDate(today.minusDays(1));
+        if (yesterdayHoliday != null && POST_EVENT_HOLIDAYS.contains(yesterdayHoliday)) {
+            candidates.add(candidate(yesterdayHoliday, today.minusDays(1), "after", today));
+        }
+        return List.copyOf(candidates);
+    }
+
+    private static HolidayCandidate candidate(String holiday, LocalDate noticeDate,
+                                              String relation, LocalDate today) {
         String key = noticeDate + ":" + holiday + ":" + relation;
         String speechKey = "holiday_notice." + holidaySlug(holiday) + "." + relation;
         String dynamic = dynamicHolidayMessage(holiday, relation, today);
         boolean useDynamic = validDynamicMessage(dynamic);
         String body = useDynamic ? dynamic : fallbackHolidayMessage(holiday, relation);
-        return Optional.of(new HolidayCandidate(key, speechKey, "[Observing] " + body, useDynamic));
+        return new HolidayCandidate(key, speechKey, "[Observing] " + body, useDynamic, false, -1);
     }
 
     private static void loadStateLocked() {
         if (stateLoaded) return;
         stateLoaded = true;
+        deliveredGreetingKeys.clear();
+        newYearStatePresent = false;
+        newYearWatermarkYear = -1;
+        newYearDeliveredYear = -1;
+        persistencePending = false;
+        persistenceAttempts = 0;
         try {
             Path state = deliveryState();
             if (!Files.isRegularFile(state)) return;
             for (String line : Files.readAllLines(state, StandardCharsets.UTF_8)) {
-                if (line.startsWith("deliveredKey=")) deliveredGreetingKey = line.substring("deliveredKey=".length()).trim();
+                if (line.startsWith("deliveredKey=")) {
+                    deliveredGreetingKey = line.substring("deliveredKey=".length()).trim();
+                    if (!deliveredGreetingKey.isBlank()) deliveredGreetingKeys.add(deliveredGreetingKey);
+                } else if (line.startsWith("deliveredKey.")) {
+                    String key = line.substring(line.indexOf('=') + 1).trim();
+                    if (!key.isBlank()) deliveredGreetingKeys.add(key);
+                } else if (line.startsWith("newYear.watermarkYear=")) {
+                    newYearWatermarkYear = Integer.parseInt(line.substring("newYear.watermarkYear=".length()).trim());
+                    newYearStatePresent = newYearWatermarkYear > 0;
+                } else if (line.startsWith("newYear.deliveredYear=")) {
+                    newYearDeliveredYear = Integer.parseInt(line.substring("newYear.deliveredYear=".length()).trim());
+                }
             }
-        } catch (Exception ignored) { deliveredGreetingKey = ""; }
+            if (!newYearStatePresent && newYearDeliveredYear > 0) {
+                newYearWatermarkYear = newYearDeliveredYear;
+                newYearStatePresent = true;
+            }
+            int legacyYear = legacyNewYearDeliveredYear(deliveredGreetingKeys);
+            if (!newYearStatePresent && legacyYear > 0) {
+                newYearWatermarkYear = legacyYear;
+                newYearDeliveredYear = legacyYear;
+                newYearStatePresent = true;
+            }
+        } catch (Exception ignored) {
+            deliveredGreetingKey = "";
+            deliveredGreetingKeys.clear();
+            newYearStatePresent = false;
+            newYearWatermarkYear = -1;
+            newYearDeliveredYear = -1;
+        }
     }
 
-    private static void persistStateLocked() {
+    private static int legacyNewYearDeliveredYear(Set<String> keys) {
+        int latest = -1;
+        for (String key : keys) {
+            if (key.length() < 31 || !key.endsWith(":New Year's Day:today")) continue;
+            try {
+                int year = Integer.parseInt(key.substring(0, 4));
+                if (key.startsWith(String.format("%04d-01-01", year))) latest = Math.max(latest, year);
+            } catch (RuntimeException ignored) { }
+        }
+        return latest;
+    }
+
+    private static void retryPendingPersistenceLocked() {
+        if (!persistencePending || persistenceAttempts >= MAX_PERSISTENCE_ATTEMPTS) return;
+        if (persistStateLocked()) {
+            persistencePending = false;
+            persistenceAttempts = 0;
+        } else {
+            persistenceAttempts++;
+        }
+    }
+
+    private static boolean persistStateLocked() {
+        Path temp = null;
         try {
             Path state = deliveryState();
             Files.createDirectories(state.getParent());
-            Path temp = Files.createTempFile(state.getParent(), ".holiday-greeting-", ".tmp");
-            Files.writeString(temp, "deliveredKey=" + deliveredGreetingKey + System.lineSeparator(),
-                    StandardCharsets.UTF_8, StandardOpenOption.TRUNCATE_EXISTING);
+            temp = Files.createTempFile(state.getParent(), ".holiday-greeting-", ".tmp");
+            StringBuilder out = new StringBuilder("deliveredKey=").append(deliveredGreetingKey).append(System.lineSeparator());
+            int index = 0;
+            for (String key : deliveredGreetingKeys) {
+                out.append("deliveredKey.").append(index++).append('=').append(key).append(System.lineSeparator());
+            }
+            if (newYearStatePresent) {
+                out.append("newYear.watermarkYear=").append(newYearWatermarkYear).append(System.lineSeparator());
+                if (newYearDeliveredYear > 0) {
+                    out.append("newYear.deliveredYear=").append(newYearDeliveredYear).append(System.lineSeparator());
+                }
+            }
+            Files.writeString(temp, out, StandardCharsets.UTF_8, StandardOpenOption.TRUNCATE_EXISTING);
             try { Files.move(temp, state, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING); }
             catch (java.nio.file.AtomicMoveNotSupportedException e) { Files.move(temp, state, StandardCopyOption.REPLACE_EXISTING); }
-        } catch (Exception ignored) { /* speech success remains true in memory; retry is safe after restart */ }
+            return true;
+        } catch (Exception ignored) {
+            if (temp != null) try { Files.deleteIfExists(temp); } catch (IOException ignoredDelete) { }
+            return false;
+        }
     }
 
     private static Path deliveryState() {
@@ -226,11 +474,11 @@ public class HolidayService {
                 ? "Valentine's Day is here, Master. A favorite meal and a little indulgence are entirely sufficient."
                 : "Valentine's Day is tomorrow, Master. We can reserve room for a good meal without assuming anything grand.";
         if ("New Year's Eve".equals(holiday)) return "today".equals(relation)
-                ? "New Year's Eve is here, Master. One meaningful intention is more useful than a dramatic list of promises."
-                : "New Year's Eve is tomorrow, Master. We can choose one promising thing to carry forward and leave the rest quiet.";
+                ? "Master, the year is nearly over. I hope the next brings you even greater success."
+                : "Master, New Year's Eve is tomorrow. I hope the next year brings you even greater success.";
         if ("New Year's Day".equals(holiday)) return "today".equals(relation)
-                ? "New Year's Day is here, Master. A calm start and one promising intention seem sufficient."
-                : "New Year's Day is tomorrow, Master. We can begin gently and let the year earn its grander plans.";
+                ? "Happy New Year, Master. I hope this year begins gently and brings you even greater success."
+                : "Master, the new year begins tomorrow. I hope it brings you greater success and a gentle beginning.";
         return "today".equals(relation)
                 ? "It is " + holiday + " today, Master. I hope the occasion leaves room for one thoughtful moment and a little rest."
                 : holiday + " is tomorrow, Master. We can mark it lightly, with no invented plans or expectations.";
@@ -254,19 +502,34 @@ public class HolidayService {
         if (!Settings.areHolidayNotificationsEnabled() || !Settings.isHolidayIncludedInIdleReport()) {
             return Optional.empty();
         }
-        LocalDate today = LocalDate.now(configuredZone());
+        return dailyReportAddition(LocalDate.now(configuredZone()),
+                Settings.isHolidayNotifyTodayEnabled(), Settings.isHolidayNotifyTomorrowEnabled());
+    }
+
+    static Optional<String> dailyReportAdditionForTests(LocalDate today,
+                                                        boolean notifyToday, boolean notifyTomorrow) {
+        return dailyReportAddition(today, notifyToday, notifyTomorrow);
+    }
+
+    private static Optional<String> dailyReportAddition(LocalDate today,
+                                                        boolean notifyToday, boolean notifyTomorrow) {
         LocalDate tomorrow = today.plusDays(1);
         String todayH = checkDate(today);
         String tomH = checkDate(tomorrow);
-        
-        if (todayH != null && Settings.isHolidayNotifyTodayEnabled()) return Optional.of("Today is " + todayH + " (" + formatDate(today) + ").");
-        if (tomH != null && Settings.isHolidayNotifyTomorrowEnabled()) return Optional.of("Tomorrow will be " + tomH + " (" + formatDate(tomorrow) + ").");
+
+        if (todayH != null && notifyToday) {
+            return Optional.of(reportHolidayMessage(todayH, "today", today));
+        }
+        if (tomH != null && notifyTomorrow) {
+            return Optional.of(reportHolidayMessage(tomH, "tomorrow", today));
+        }
         return Optional.empty();
     }
 
-    private static String formatDate(LocalDate date) {
-        return date.getMonth().getDisplayName(java.time.format.TextStyle.FULL, java.util.Locale.US)
-                + " " + date.getDayOfMonth();
+    private static String reportHolidayMessage(String holiday, String relation, LocalDate today) {
+        String dynamic = dynamicHolidayMessage(holiday, relation, today);
+        if (validDynamicMessage(dynamic)) return dynamic;
+        return fallbackHolidayMessage(holiday, relation);
     }
 
     /** Uses the user's configured location timezone and fails safely to the host timezone. */
@@ -312,11 +575,11 @@ public class HolidayService {
                     ? "It is Valentine's Day today, Master. A good excuse for a favorite meal, a heartfelt message, or a little indulgence."
                     : "Valentine's Day is tomorrow, Master. Shall we plan a favorite meal or a thoughtful gesture?";
             case "New Year's Eve" -> today
-                    ? "It is New Year's Eve today, Master. Shall we reflect on the year and choose something meaningful to carry forward?"
-                    : "New Year's Eve is tomorrow, Master. Shall we make a small plan for the celebration and the year ahead?";
+                    ? "Master, the year is nearly over. I hope the next brings you even greater success."
+                    : "Master, New Year's Eve is tomorrow. I hope the next year brings you even greater success.";
             case "New Year's Day" -> today
-                    ? "It is New Year's Day today, Master. A fresh beginning deserves a calm start and one promising intention."
-                    : "New Year's Day is tomorrow, Master. Shall we choose one promising intention for the year ahead?";
+                    ? "Happy New Year, Master. I hope this year begins gently and brings you even greater success."
+                    : "Master, the new year begins tomorrow. I hope it brings you greater success and a gentle beginning.";
             case "Star Wars Day" -> today
                     ? "It is Star Wars Day today, Master. This seems like an excellent excuse for a favorite space adventure."
                     : "Star Wars Day is tomorrow, Master. Shall we queue up a favorite space adventure?";

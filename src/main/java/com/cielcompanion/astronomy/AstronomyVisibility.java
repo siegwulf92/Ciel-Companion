@@ -22,6 +22,40 @@ public final class AstronomyVisibility {
         }
     }
 
+    public record AutomaticReportDecision(boolean eligible, String reason) { }
+
+    /**
+     * Gate the automatic idle astronomy report. Explicit astronomy commands do
+     * not use this policy. Unknown, stale, or unsuitable observations fail
+     * closed so an automatic report never presents a daylight or unverified
+     * sky as useful viewing.
+     */
+    public static AutomaticReportDecision evaluateAutomaticReport(
+            ZonedDateTime now,
+            LocalTime sunriseTime,
+            LocalTime sunsetTime,
+            boolean weatherPresent,
+            boolean weatherFresh,
+            boolean weatherDaytime,
+            int cloudCoverPercent,
+            double visibilityKm,
+            int maxClouds) {
+        SolarWindow solar = evaluate(now, sunriseTime, sunsetTime);
+        if (solar == null) return new AutomaticReportDecision(false, "solar visibility is unknown");
+        if (solar.daylight()) return new AutomaticReportDecision(false, "daylight");
+        if (solar.twilight()) return new AutomaticReportDecision(false, "twilight is not yet a useful dark-sky window");
+        if (!weatherPresent) return new AutomaticReportDecision(false, "weather visibility is unknown");
+        if (!weatherFresh) return new AutomaticReportDecision(false, "weather visibility is stale");
+        if (weatherDaytime) return new AutomaticReportDecision(false, "weather reports daylight");
+        if (cloudCoverPercent < 0 || !Double.isFinite(visibilityKm) || visibilityKm < 0) {
+            return new AutomaticReportDecision(false, "weather visibility is unknown");
+        }
+        if (!AstronomyNarrativeFacts.clearViewing(weatherDaytime, cloudCoverPercent, visibilityKm, maxClouds)) {
+            return new AutomaticReportDecision(false, "cloud or visibility conditions are unsuitable");
+        }
+        return new AutomaticReportDecision(true, "fresh dark-sky visibility is confirmed");
+    }
+
     public static SolarWindow evaluate(ZonedDateTime now, LocalTime sunriseTime, LocalTime sunsetTime) {
         if (now == null || sunriseTime == null || sunsetTime == null) return null;
         ZoneId zone = now.getZone();
