@@ -72,7 +72,9 @@ public final class FixedLineSpeechCache {
             try {
                 Files.write(verified, bytes);
                 if (!playbackAllowed.getAsBoolean()) return Result.BLOCKED;
-                if (!AzureSpeechService.playProviderWavFile(verified.toFile(), key, false, verifiedAudio.text())) return Result.MISS;
+                boolean played = AzureSpeechService.playProviderWavFile(
+                        verified.toFile(), key, false, verifiedAudio.text());
+                if (!played || Thread.currentThread().isInterrupted()) return Result.MISS;
                 FINISHED.add(identity);
                 return Result.HIT;
             } finally {
