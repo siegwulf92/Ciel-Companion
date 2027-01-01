@@ -43,6 +43,21 @@ public class SpeechService {
 
     private record SpeechMood(String source, String style, String pitch, double intensity) {}
 
+    /** Package-private deterministic seam for provider-boundary regression tests. */
+    interface ProviderHooks {
+        boolean qwenPrimary();
+        boolean qwenConfigured();
+        boolean qwenSpeak(String text);
+        boolean azureAvailable();
+        boolean azureSpeak(String text, String key, String style, String pitch, String langCode);
+    }
+
+    private static volatile ProviderHooks providerHooksForTests;
+
+    static void setProviderHooksForTests(ProviderHooks hooks) {
+        providerHooksForTests = hooks;
+    }
+
     private static final ExecutorService speechExecutor = Executors.newSingleThreadExecutor();
     // A microphone-toggle acknowledgement must not wait behind a stalled
     // provider request or a long sequential dialogue task.
@@ -860,8 +875,7 @@ public class SpeechService {
 
     private static boolean executeSpeechBlocking(String text, String key, int rate, String style, String pitch,
                                               String langCode, long taskGeneration, boolean breezeEligible) {
-        if (WindowsApiService.isSessionLocked() || Thread.currentThread().isInterrupted()
-                || taskGeneration != speechGeneration.get()) return false;
+        if (WindowsApiService.isSessionLocked() || speechCancellationRequested(taskGeneration)) return false;
 
         try {
             if (voiceListener != null) voiceListener.setInternalMute(true);
@@ -869,6 +883,7 @@ public class SpeechService {
             AzureSpeechService.isIntentionalCancellation = false;
 
             FixedLineSpeechCache.Result fixedLine = FixedLineSpeechCache.tryPlay(text, key, langCode);
+            if (abortSpeechAfterCancellation(taskGeneration)) return false;
             if (fixedLine == FixedLineSpeechCache.Result.HIT
                     || fixedLine == FixedLineSpeechCache.Result.DUPLICATE) {
                 System.out.println("[Speech Delivery] status=completed key=" + safeSpeechLogKey(key)
@@ -882,19 +897,27 @@ public class SpeechService {
             boolean qwenLocalAttempted = false;
             // Qwen/Kobold is an explicit opt-in provider. Keep the existing
             // "local" provider mapped to Windows SAPI for compatibility.
-            boolean qwenLocalPrimary = "qwen-local".equalsIgnoreCase(
-                    Settings.getTtsPrimaryProvider());
+            boolean qwenLocalPrimary = providerHooksForTests != null
+                    ? providerHooksForTests.qwenPrimary()
+                    : "qwen-local".equalsIgnoreCase(Settings.getTtsPrimaryProvider());
             if (qwenLocalPrimary) {
                 qwenLocalAttempted = true;
-                if (KoboldLocalTtsService.isConfigured()) {
+                if (providerHooksForTests != null ? providerHooksForTests.qwenConfigured()
+                        : KoboldLocalTtsService.isConfigured()) {
                     String qwenText = prepareQwenLocalText(text, key, langCode);
                     if (qwenText.isBlank()) {
                         System.out.println("[Local Qwen TTS] Primary skipped reason=phonokana-unavailable; continuing fallback chain.");
+                    } else if (abortSpeechAfterCancellation(taskGeneration)) {
+                        return false;
                     } else {
-                        localSuccess = KoboldLocalTtsService.speak(qwenText);
+                        localSuccess = providerHooksForTests != null
+                                ? providerHooksForTests.qwenSpeak(qwenText)
+                                : KoboldLocalTtsService.speak(qwenText);
                     }
                     if (localSuccess) {
                         deliveryProvider = "qwen-local";
+                    } else if (abortSpeechAfterCancellation(taskGeneration)) {
+                        return false;
                     } else {
                         System.out.println("[Local Qwen TTS] Primary render failed; continuing fallback chain.");
                     }
@@ -923,7 +946,9 @@ public class SpeechService {
                 } else if (!reportPolicyAllows) {
                     System.out.println("[Breeze TTS] Skipped reason=report-synthesis-disabled key=" + safeSpeechLogKey(key));
                 } else {
+                    if (abortSpeechAfterCancellation(taskGeneration)) return false;
                     breezeSuccess = BreezeSpeechService.speak(text, key, style, pitch, langCode);
+                    if (abortSpeechAfterCancellation(taskGeneration)) return false;
                     if (breezeSuccess) {
                         deliveryProvider = "breeze";
                         System.out.println(breezeCacheHit
@@ -947,15 +972,19 @@ public class SpeechService {
             // default, but remains opt-in for public builds.
             if (!localSuccess && !breezeSuccess && !qwenLocalAttempted && Settings.isLocalTtsFallbackBeforeAzure()
                     && !ReportSpeechPolicy.isReportKey(key)) {
+                if (abortSpeechAfterCancellation(taskGeneration)) return false;
                 if (KoboldLocalTtsService.isConfigured()) {
                     localSuccess = KoboldLocalTtsService.speak(text);
                     if (localSuccess) {
                         deliveryProvider = "qwen-local";
+                    } else if (abortSpeechAfterCancellation(taskGeneration)) {
+                        return false;
                     }
                 }
             }
             if (!qwenLocalPrimary && !localSuccess && !breezeSuccess && Settings.isLocalTtsFallbackBeforeAzure()
                     && !ReportSpeechPolicy.isReportKey(key)) {
+                if (abortSpeechAfterCancellation(taskGeneration)) return false;
                 localSuccess = speakWithLocalSapi(text, langCode, taskGeneration);
                 if (localSuccess) {
                     deliveryProvider = "sapi-local";
@@ -966,11 +995,17 @@ public class SpeechService {
             }
 
             boolean azureSuccess = false;
-            if (!localSuccess && !breezeSuccess && gameLaunchWindowOpen() && AzureSpeechService.isAvailable()) {
-                azureSuccess = AzureSpeechService.speak(text, key, style, pitch, langCode);
+            if (!localSuccess && !breezeSuccess && !speechCancellationRequested(taskGeneration)
+                    && gameLaunchWindowOpen()
+                    && (providerHooksForTests != null
+                            ? providerHooksForTests.azureAvailable() : AzureSpeechService.isAvailable())) {
+                azureSuccess = providerHooksForTests != null
+                        ? providerHooksForTests.azureSpeak(text, key, style, pitch, langCode)
+                        : AzureSpeechService.speak(text, key, style, pitch, langCode);
                 if (azureSuccess) {
                     deliveryProvider = "azure";
                     System.out.println("Ciel Debug: Azure Speech successful (Key: " + (key != null ? key : "Dynamic") + ", Style: " + style + ")");
+                    if (abortSpeechAfterCancellation(taskGeneration)) return false;
                     if (!qwenLocalPrimary && !isNonPrefetchableSpeechKey(key)) {
                         queueBreezePrefetch(text, key, style, pitch, langCode);
                     }
@@ -983,19 +1018,24 @@ public class SpeechService {
 
             // If both the Breeze cache and Azure are unavailable, a direct
             // Breeze request is still the last hosted-provider fallback.
-            if (!qwenLocalPrimary && !breezeSuccess && !azureSuccess && gameLaunchWindowOpen()
+            if (!qwenLocalPrimary && !breezeSuccess && !azureSuccess && !speechCancellationRequested(taskGeneration)
+                    && gameLaunchWindowOpen()
                     && BreezeSpeechService.isAvailable() && breezeEligible
                     && ReportSpeechPolicy.maySynthesize(key, Settings.isBreezeReportSynthesisEnabled())) {
+                if (abortSpeechAfterCancellation(taskGeneration)) return false;
                 breezeSuccess = BreezeSpeechService.speak(text, key, style, pitch, langCode);
+                if (abortSpeechAfterCancellation(taskGeneration)) return false;
                 if (breezeSuccess) {
                     deliveryProvider = "breeze";
                     System.out.println("Ciel Debug: Breeze Speech successful (generated fallback).");
                 }
             }
 
+            if (abortSpeechAfterCancellation(taskGeneration)) return false;
             boolean sapiSuccess = localSuccess;
-            if (!localSuccess && !azureSuccess && !breezeSuccess && gameLaunchWindowOpen() && !AzureSpeechService.isIntentionalCancellation
-                    && taskGeneration == speechGeneration.get() && !Thread.currentThread().isInterrupted()) {
+            if (!localSuccess && !azureSuccess && !breezeSuccess && gameLaunchWindowOpen()
+                    && !speechCancellationRequested(taskGeneration)
+                    && !AzureSpeechService.isIntentionalCancellation) {
                 System.out.println("Ciel Debug: SAPI Speaking (Clean Fallback): \"" + text + "\"");
 
                 String safeSsml = AzureSpeechService.buildFallbackSsml(text, langCode).replace("'", "''");
@@ -1033,6 +1073,7 @@ public class SpeechService {
                             // speech gets the same PCM envelope, word timing,
                             // GUI state, and media handoff as Breeze/Azure.
                             sapiSuccess = AzureSpeechService.playProviderWavFile(fallbackWav, "SapiFallback", false, text);
+                            if (abortSpeechAfterCancellation(taskGeneration)) return false;
                             if (sapiSuccess) deliveryProvider = "sapi";
                         } else if (p.isAlive()) {
                             p.destroyForcibly();
@@ -1071,6 +1112,22 @@ public class SpeechService {
                 ShortTermMemoryService.getMemory().setPrivilegedMode(true, 15);
             }
         }
+    }
+
+    static boolean shouldAbortProviderFallback(long taskGeneration, long currentGeneration,
+                                               boolean interrupted) {
+        return taskGeneration != currentGeneration || interrupted;
+    }
+
+    private static boolean abortSpeechAfterCancellation(long taskGeneration) {
+        if (!speechCancellationRequested(taskGeneration)) return false;
+        System.out.println("[Speech Delivery] status=cancelled reason=provider_boundary");
+        return true;
+    }
+
+    private static boolean speechCancellationRequested(long taskGeneration) {
+        return shouldAbortProviderFallback(taskGeneration, speechGeneration.get(),
+                Thread.currentThread().isInterrupted());
     }
 
     private static String escapePowerShellSingleQuoted(String value) {
@@ -1114,7 +1171,9 @@ public class SpeechService {
                 if (process.isAlive()) process.destroyForcibly();
                 return false;
             }
-            return AzureSpeechService.playProviderWavFile(fallbackWav, "SapiLocal", false, text);
+            boolean played = AzureSpeechService.playProviderWavFile(fallbackWav, "SapiLocal", false, text);
+            if (speechCancellationRequested(taskGeneration)) return false;
+            return played;
         } catch (Exception ignored) {
             return false;
         } finally {

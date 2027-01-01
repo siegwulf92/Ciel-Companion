@@ -183,6 +183,13 @@ public final class KoboldLocalTtsService {
                 } else {
                     result = request.get(remainingNanos, TimeUnit.NANOSECONDS);
                 }
+            } catch (InterruptedException interrupted) {
+                request.cancel(true);
+                activeConnection.disconnect();
+                Thread.currentThread().interrupt();
+                System.out.println("[Local Qwen TTS] Cancelled reason=interrupted mode="
+                        + (background ? "prewarm" : "speech"));
+                return null;
             } catch (TimeoutException timeout) {
                 request.cancel(true);
                 activeConnection.disconnect();

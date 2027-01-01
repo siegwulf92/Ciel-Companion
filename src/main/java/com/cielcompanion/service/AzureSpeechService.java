@@ -589,7 +589,7 @@ public class AzureSpeechService {
         } catch (InterruptedException e) {
             System.out.println("Ciel Debug: Audio playback was intentionally interrupted/cancelled.");
             Thread.currentThread().interrupt();
-            return true;
+            return false;
         } catch (Exception e) {
             if (e instanceof UnsupportedAudioFileException || e instanceof IllegalArgumentException) {
                 quarantineInvalidAudio(file, "unsupported-format");
